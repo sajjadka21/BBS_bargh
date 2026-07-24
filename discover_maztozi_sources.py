@@ -516,54 +516,6 @@ def launch_browser(playwright: Any) -> Any:
         ) from exc
 
 
-def run_pending_discoveries(browser: Any) -> int:
-    config = read_worker_config()
-    pending = config.get("pending_discovery")
-    if not isinstance(pending, list) or not pending:
-        print("No pending city discovery request exists.")
-        return 0
-    processed = 0
-    for item in pending:
-        if not isinstance(item, dict):
-            continue
-        city_key = str(item.get("key", "")).strip()
-        city_label = str(item.get("label", "")).strip()
-        if not city_key or not city_label:
-            continue
-        print(f"[discovery] Looking up Maztozi sources for {city_label}...")
-        try:
-            ids = discover_one(browser, city_label)
-            if not ids:
-                raise RuntimeError(
-                    "Maztozi did not send any /api/outages request after selecting the city."
-                )
-            post_result(city_key, city_label, ids)
-            print(f"[discovery] {city_label}: {ids}")
-        except Exception as exc:  # noqa: BLE001 - every item should produce a proposal result.
-            error = str(exc)[:900]
-            post_result(city_key, city_label, [], error)
-            print(f"[discovery] {city_label} failed: {error}")
-        processed += 1
-    return processed
-
-
-def run_all_discovery(browser: Any) -> int:
-    labels = list_all_county_labels(browser)
-    print(f"[discovery-all] Found {len(labels)} county labels.")
-    items: list[dict[str, Any]] = []
-    for index, label in enumerate(labels, start=1):
-        print(f"[discovery-all] {index}/{len(labels)} {label}")
-        try:
-            ids = discover_one(browser, label)
-            if not ids:
-                raise RuntimeError("No /api/outages city value was captured.")
-            items.append({"label": label, "source_city_ids": ids, "error": ""})
-        except Exception as exc:  # noqa: BLE001 - retain partial results for admin review.
-            items.append({"label": label, "source_city_ids": [], "error": str(exc)[:900]})
-    post_bulk_result(items)
-    return len(items)
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("pending", "all"), default="pending")
