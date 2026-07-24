@@ -1,0 +1,150 @@
+﻿name: Scheduled Bot Maintenance
+
+on:
+  schedule:
+    - cron: "0 */3 * * *"
+    - cron: "30 1 * * *"
+
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Scheduled operation to run manually
+        required: true
+        type: choice
+        default: fetch_all
+        options:
+          - fetch_all
+          - discover_changes
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-all:
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+      inputs.operation == 'fetch_all') ||
+      (github.event_name == 'schedule' &&
+      github.event.schedule == '0 */3 * * *')
+
+    runs-on: [self-hosted, Windows]
+    timeout-minutes: 90
+
+    concurrency:
+      group: bbs-bargh-scheduled-fetch
+      cancel-in-progress: true
+
+    defaults:
+      run:
+        shell: powershell
+
+    env:
+      PYTHON_EXE: C:\Users\sajjad.ka21\AppData\Local\Programs\Python\Python310\python.exe
+      WORKER_SYNC_URL: ${{ secrets.WORKER_SYNC_URL }}
+      WORKER_SYNC_SECRET: ${{ secrets.WORKER_SYNC_SECRET }}
+      BARGHEMAN_AUTHORIZATION: ${{ secrets.BARGHEMAN_AUTHORIZATION }}
+      BARGHEMAN_PLANNED_TEMPLATE: ${{ secrets.BARGHEMAN_PLANNED_TEMPLATE }}
+      FETCH_SOURCE: github-self-hosted-scheduled
+      AUTO_DISCOVER_MAZTOZI_SOURCES: "0"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate runner and install dependencies
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if (-not (Test-Path -LiteralPath $env:PYTHON_EXE)) {
+            throw "Python was not found at $env:PYTHON_EXE"
+          }
+
+          & $env:PYTHON_EXE -m pip install `
+            --disable-pip-version-check `
+            requests `
+            jdatetime `
+            tzdata `
+            truststore
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Python dependency installation failed."
+          }
+
+      - name: Fetch Maztozi cities
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          & $env:PYTHON_EXE ".\khamooshi_notify.py"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Maztozi fetch failed."
+          }
+
+      - name: Fetch bill lookups
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          & $env:PYTHON_EXE ".\bargheman_special_fetch.py"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Bill lookup fetch failed."
+          }
+
+  discover-source-changes:
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+      inputs.operation == 'discover_changes') ||
+      (github.event_name == 'schedule' &&
+      github.event.schedule == '30 1 * * *')
+
+    runs-on: [self-hosted, Windows]
+    timeout-minutes: 90
+
+    concurrency:
+      group: bbs-bargh-scheduled-discovery
+      cancel-in-progress: true
+
+    defaults:
+      run:
+        shell: powershell
+
+    env:
+      PYTHON_EXE: C:\Users\sajjad.ka21\AppData\Local\Programs\Python\Python310\python.exe
+      WORKER_SYNC_URL: ${{ secrets.WORKER_SYNC_URL }}
+      WORKER_SYNC_SECRET: ${{ secrets.WORKER_SYNC_SECRET }}
+      PLAYWRIGHT_BROWSER_CHANNEL: chrome
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate runner and install dependencies
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if (-not (Test-Path -LiteralPath $env:PYTHON_EXE)) {
+            throw "Python was not found at $env:PYTHON_EXE"
+          }
+
+          & $env:PYTHON_EXE -m pip install `
+            --disable-pip-version-check `
+            requests `
+            playwright
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Python dependency installation failed."
+          }
+
+      - name: Discover new or changed Maztozi city codes
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          & $env:PYTHON_EXE `
+            ".\discover_maztozi_sources.py" `
+            "--mode" `
+            "all" `
+            "--changes-only"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Maztozi discovery failed."
+          }

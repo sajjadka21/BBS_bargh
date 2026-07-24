@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -146,137 +147,362 @@ def extract_city_id(post_data: str | None) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def click_county_trigger(page: Any) -> None:
-    trigger_candidates = [
-        page.locator("label", has_text="شهرستان")
-        .locator("xpath=following-sibling::*")
-        .locator("button")
-        .first,
-        page.get_by_role("button", name=re.compile("انتخاب شهرستان|شهرستان")),
-        page.locator("button").filter(has_text="انتخاب شهرستان").first,
-    ]
-    for candidate in trigger_candidates:
-        try:
-            if candidate.count() and candidate.first.is_visible():
-                candidate.first.click(timeout=5000)
-                page.wait_for_timeout(700)
-                return
-        except Exception:
-            continue
-    raise RuntimeError("County selector was not found on Maztozi.")
+def county_field(page: Any) -> Any:
+    label = page.locator("label").filter(
+        has_text=re.compile(r"^\s*شهرستان\s*$")
+    ).first
+
+    if not label.count():
+        raise RuntimeError(
+            "County field label was not found on Maztozi."
+        )
+
+    return label.locator("xpath=..")
+
+
+def click_county_trigger(page: Any) -> Any:
+    field = county_field(page)
+    trigger = field.locator("button").first
+
+    if not trigger.count() or not trigger.is_visible():
+        raise RuntimeError(
+            "County selector was not found on Maztozi."
+        )
+
+    trigger.click(timeout=5000)
+    page.wait_for_timeout(500)
+    return field
+
+
+def visible_county_options(page: Any) -> Any:
+    field = click_county_trigger(page)
+    options = field.locator("ul li button")
+
+    if not options.count():
+        raise RuntimeError(
+            "No county option was found in the Maztozi selector."
+        )
+
+    return options
 
 
 def click_county(page: Any, city_label: str) -> None:
-    click_county_trigger(page)
-    option_candidates = [
-        page.get_by_role("option", name=city_label, exact=True),
-        page.locator("[cmdk-item]").filter(has_text=city_label),
-        page.locator('[role="option"]').filter(has_text=city_label),
-        page.get_by_text(city_label, exact=True),
-        page.locator("button").filter(has_text=city_label),
+    options = visible_county_options(page)
+    exact = re.compile(
+        rf"^\s*{re.escape(city_label)}\s*$"
+    )
+    matches = options.filter(has_text=exact)
+
+    visible_matches = [
+        matches.nth(index)
+        for index in range(matches.count())
+        if matches.nth(index).is_visible()
     ]
-    for candidate in option_candidates:
-        try:
-            count = candidate.count()
-            for index in range(count - 1, -1, -1):
-                item = candidate.nth(index)
-                if item.is_visible() and item.inner_text().strip() == city_label:
-                    item.click(timeout=5000)
-                    return
-        except Exception:
-            continue
-    raise RuntimeError(f"County option was not found: {city_label}")
+
+    if len(visible_matches) != 1:
+        raise RuntimeError(
+            f"Expected one visible county option for "
+            f"{city_label!r}; found {len(visible_matches)}."
+        )
+
+    visible_matches[0].click(timeout=5000)
+    page.wait_for_timeout(400)
 
 
-def discover_one(browser: Any, city_label: str) -> list[int]:
+def click_search(page: Any) -> None:
+    exact = re.compile(r"^\s*جستجو\s*$")
+    candidates = page.locator("button").filter(
+        has_text=exact
+    )
+
+    for index in range(candidates.count()):
+        candidate = candidates.nth(index)
+
+        if candidate.is_visible():
+            candidate.click(timeout=5000)
+            return
+
+    raise RuntimeError(
+        "Maztozi search button was not found."
+    )
+
+
+def discover_one(
+    browser: Any,
+    city_label: str,
+) -> list[int]:
     context = browser.new_context(locale="fa-IR")
     page = context.new_page()
-    captured: set[int] = set()
+    captured: list[int] = []
 
     def on_request(request: Any) -> None:
         try:
-            if "/api/outages" not in urlsplit(request.url).path.lower():
+            if request.method.upper() != "POST":
                 return
+
+            if (
+                "/api/outages"
+                not in urlsplit(request.url).path.lower()
+            ):
+                return
+
             city_id = extract_city_id(request.post_data)
+
             if city_id is not None:
-                captured.add(city_id)
+                captured.append(city_id)
+
         except Exception:
             return
 
     page.on("request", on_request)
+
     try:
-        page.goto(MAZTOZI_URL, wait_until="domcontentloaded", timeout=60000)
+        page.goto(
+            MAZTOZI_URL,
+            wait_until="domcontentloaded",
+            timeout=60000,
+        )
         page.wait_for_timeout(2500)
+
         click_county(page, city_label)
-        page.wait_for_timeout(6500)
-        return sorted(captured)
+
+        # Requests created during page load or county selection do not
+        # necessarily describe the final selected county.
+        captured.clear()
+
+        click_search(page)
+
+        deadline = time.monotonic() + 15
+
+        while time.monotonic() < deadline and not captured:
+            page.wait_for_timeout(250)
+
+        if captured:
+            # Preserve every distinct code emitted by the explicit Search.
+            # This also protects us if Maztozi adds another city code later.
+            page.wait_for_timeout(1500)
+
+        return sorted(set(captured))
+
     finally:
         context.close()
 
 
-def list_all_county_labels(browser: Any) -> list[str]:
+def list_all_county_labels(
+    browser: Any,
+) -> list[str]:
     context = browser.new_context(locale="fa-IR")
     page = context.new_page()
+
     try:
-        page.goto(MAZTOZI_URL, wait_until="domcontentloaded", timeout=60000)
+        page.goto(
+            MAZTOZI_URL,
+            wait_until="domcontentloaded",
+            timeout=60000,
+        )
         page.wait_for_timeout(2500)
-        click_county_trigger(page)
-        labels: set[str] = set()
-        stable_rounds = 0
-        previous_count = -1
-        for _ in range(80):
-            values = page.evaluate(
-                r"""
-                () => {
-                  const selectors = [
-                    '[role="option"]',
-                    '[cmdk-item]',
-                    '[data-radix-collection-item]',
-                    '[role="listbox"] button',
-                    '[role="dialog"] button'
-                  ];
-                  const out = [];
-                  for (const selector of selectors) {
-                    for (const el of document.querySelectorAll(selector)) {
-                      const rect = el.getBoundingClientRect();
-                      const style = getComputedStyle(el);
-                      if (rect.width <= 0 || rect.height <= 0 || style.visibility === 'hidden') continue;
-                      const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-                      if (text) out.push(text);
-                    }
-                  }
-                  const containers = [...document.querySelectorAll(
-                    '[role="listbox"], [data-radix-popper-content-wrapper], [class*="overflow-y-auto"], [class*="max-h-"]'
-                  )].filter(el => el.scrollHeight > el.clientHeight + 2);
-                  for (const el of containers) {
-                    el.scrollTop = Math.min(el.scrollTop + Math.max(180, el.clientHeight * 0.8), el.scrollHeight);
-                  }
-                  return out;
-                }
-                """
-            )
-            for raw in values:
-                text = re.sub(r"\s+", " ", str(raw)).strip()
-                if (
-                    2 <= len(text) <= 50
-                    and text not in {"انتخاب شهرستان", "شهرستان", "جستجو", "بستن"}
-                    and not any(ch.isdigit() for ch in text)
-                ):
-                    labels.add(text)
-            if len(labels) == previous_count:
-                stable_rounds += 1
-            else:
-                stable_rounds = 0
-                previous_count = len(labels)
-            if stable_rounds >= 5:
-                break
-            page.wait_for_timeout(250)
+
+        options = visible_county_options(page)
+
+        labels = {
+            re.sub(r"\s+", " ", text).strip()
+            for text in options.all_inner_texts()
+            if re.sub(r"\s+", " ", text).strip()
+        }
+
         if not labels:
-            raise RuntimeError("No county option was found in the Maztozi selector.")
+            raise RuntimeError(
+                "No county option was found "
+                "in the Maztozi selector."
+            )
+
         return sorted(labels)
+
     finally:
         context.close()
 
+
+def active_city_sources_by_label() -> dict[str, list[int]]:
+    config = read_worker_config()
+    rows = config.get("cities")
+
+    if not isinstance(rows, list):
+        return {}
+
+    result: dict[str, list[int]] = {}
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+
+        label = re.sub(
+            r"\s+",
+            " ",
+            str(row.get("label", "")),
+        ).strip()
+
+        raw_ids = row.get("source_city_ids")
+
+        if not label or not isinstance(raw_ids, list):
+            continue
+
+        ids = sorted(
+            {
+                int(value)
+                for value in raw_ids
+                if str(value).isdigit()
+                and int(value) > 0
+            }
+        )
+
+        result[label] = ids
+
+    return result
+
+
+def run_pending_discoveries(
+    browser: Any,
+) -> int:
+    config = read_worker_config()
+    pending = config.get("pending_discovery")
+
+    if not isinstance(pending, list) or not pending:
+        print(
+            "No pending city discovery request exists."
+        )
+        return 0
+
+    processed = 0
+
+    for item in pending:
+        if not isinstance(item, dict):
+            continue
+
+        city_key = str(item.get("key", "")).strip()
+        city_label = str(item.get("label", "")).strip()
+
+        if not city_key or not city_label:
+            continue
+
+        print(
+            f"[discovery] Looking up Maztozi sources "
+            f"for {city_label}..."
+        )
+
+        try:
+            ids = discover_one(browser, city_label)
+
+            if not ids:
+                raise RuntimeError(
+                    "Maztozi did not send a POST "
+                    "/api/outages request after Search."
+                )
+
+            post_result(
+                city_key,
+                city_label,
+                ids,
+            )
+
+            print(
+                f"[discovery] {city_label}: {ids}"
+            )
+
+        except Exception as exc:
+            error = str(exc)[:900]
+
+            post_result(
+                city_key,
+                city_label,
+                [],
+                error,
+            )
+
+            print(
+                f"[discovery] {city_label} failed: "
+                f"{error}"
+            )
+
+        processed += 1
+
+    return processed
+
+
+def run_all_discovery(
+    browser: Any,
+    changes_only: bool = False,
+) -> int:
+    labels = list_all_county_labels(browser)
+
+    current = (
+        active_city_sources_by_label()
+        if changes_only
+        else {}
+    )
+
+    print(
+        f"[discovery-all] Found "
+        f"{len(labels)} county labels."
+    )
+
+    items: list[dict[str, Any]] = []
+
+    for index, label in enumerate(labels, start=1):
+        print(
+            f"[discovery-all] "
+            f"{index}/{len(labels)} {label}"
+        )
+
+        try:
+            ids = discover_one(browser, label)
+
+            if not ids:
+                raise RuntimeError(
+                    "No POST /api/outages city value "
+                    "was captured after Search."
+                )
+
+            if (
+                changes_only
+                and current.get(label) == ids
+            ):
+                print(
+                    f"[discovery-all] "
+                    f"{label}: unchanged {ids}"
+                )
+                continue
+
+            items.append(
+                {
+                    "label": label,
+                    "source_city_ids": ids,
+                    "error": "",
+                }
+            )
+
+        except Exception as exc:
+            items.append(
+                {
+                    "label": label,
+                    "source_city_ids": [],
+                    "error": str(exc)[:900],
+                }
+            )
+
+    if items:
+        post_bulk_result(items)
+
+        print(
+            f"[discovery-all] Submitted "
+            f"{len(items)} changed/new result(s)."
+        )
+    else:
+        print(
+            "[discovery-all] "
+            "No source changes were detected."
+        )
+
+    return len(items)
 
 def launch_browser(playwright: Any) -> Any:
     channel = os.environ.get("PLAYWRIGHT_BROWSER_CHANNEL", "chrome").strip() or "chrome"
@@ -341,7 +567,15 @@ def run_all_discovery(browser: Any) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("pending", "all"), default="pending")
-    parser.add_argument("--operation-id", default=os.environ.get("MANUAL_OPERATION_ID", ""))
+    parser.add_argument(
+        "--operation-id",
+        default=os.environ.get("MANUAL_OPERATION_ID", ""),
+    )
+    parser.add_argument(
+        "--changes-only",
+        action="store_true",
+        help="Submit only new or changed city mappings.",
+    )
     args = parser.parse_args()
 
     try:
@@ -356,7 +590,10 @@ def main() -> int:
             browser = launch_browser(playwright)
             try:
                 processed = (
-                    run_all_discovery(browser)
+                    run_all_discovery(
+                        browser,
+                        changes_only=args.changes_only,
+                    )
                     if args.mode == "all"
                     else run_pending_discoveries(browser)
                 )
