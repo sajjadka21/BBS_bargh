@@ -203,7 +203,7 @@ jobs:
             ""
           }
           else {
-            "اجرای عملیات در GitHub Actions ناموفق بود. گزارش اجرای Workflow را بررسی کنید."
+            "The operation failed in GitHub Actions. Review the workflow run logs for details."
           }
 
           $body = @{
