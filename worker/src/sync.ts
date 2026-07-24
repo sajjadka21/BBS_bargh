@@ -59,6 +59,41 @@ function requireText(value: unknown, field: string, maxLength: number): string {
   return normalized;
 }
 
+function requireMachineKey(
+  value: unknown,
+  field: string,
+  maxLength: number,
+): string {
+  if (typeof value !== "string") {
+    throw new Error(`${field} must be a string.`);
+  }
+
+  const normalized = value
+    .trim()
+    .replace(/[\u06F0-\u06F9]/g, (digit) =>
+      String(digit.charCodeAt(0) - 0x06f0),
+    )
+    .replace(/[\u0660-\u0669]/g, (digit) =>
+      String(digit.charCodeAt(0) - 0x0660),
+    );
+
+  if (!normalized) {
+    throw new Error(`${field} cannot be empty.`);
+  }
+
+  if (normalized.length > maxLength) {
+    throw new Error(`${field} is too long.`);
+  }
+
+  if (!/^[A-Za-z0-9_-]+$/.test(normalized)) {
+    throw new Error(
+      `${field} contains unsupported characters.`,
+    );
+  }
+
+  return normalized;
+}
+
 function optionalText(value: unknown, maxLength: number): string {
   if (value === undefined || value === null) {
     return "";
@@ -617,7 +652,7 @@ export async function synchronizeSnapshots(
     }
 
     const cityInput = rawCity as CitySnapshotInput;
-    const cityKey = requireText(cityInput.city_key, "city_key", 50);
+    const cityKey = requireMachineKey(cityInput.city_key, "city_key", 50);
     const city = cityByKey(cityKey);
     if (!city) {
       throw new Error(`Unsupported city_key: ${cityKey}`);
