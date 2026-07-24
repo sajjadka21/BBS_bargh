@@ -41,6 +41,16 @@ function parseSourceIds(value: string): number[] {
   }
 }
 
+function cityLabelIdentity(value: string): string {
+  return normalizePersianText(value)
+    .replaceAll("ي", "ی")
+    .replaceAll("ك", "ک")
+    .replace(
+      /[\u200c\u200d\u2060\u00ad\s_‐-‒–—―-]+/g,
+      "",
+    );
+}
+
 export async function listManagedCities(db: D1Database): Promise<ManagedCity[]> {
   const cityResult = await db.prepare(
     "SELECT city_key, city_label, is_active, discovery_status, discovery_requested_at " +
@@ -87,7 +97,10 @@ export async function findCityByLabel(
   db: D1Database,
   cityLabel: string,
 ): Promise<ManagedCity | null> {
-  return (await listManagedCities(db)).find((city) => city.label === cityLabel) ?? null;
+  const identity = cityLabelIdentity(cityLabel);
+  return (await listManagedCities(db)).find(
+    (city) => cityLabelIdentity(city.label) === identity,
+  ) ?? null;
 }
 
 export async function findSourceConflicts(
@@ -385,7 +398,7 @@ async function analyzeBulkDiscovery(
   const errors: BulkDiscoverySummary["errors"] = [];
   const existing = await listManagedCities(db);
   const existingByLabel = new Map(
-    existing.map((city) => [normalizePersianText(city.label), city]),
+    existing.map((city) => [cityLabelIdentity(city.label), city]),
   );
   const labelsBySource = new Map<number, Set<string>>();
   for (const item of items) {
@@ -415,7 +428,7 @@ async function analyzeBulkDiscovery(
       });
       continue;
     }
-    const existingCity = existingByLabel.get(normalizePersianText(item.label));
+    const existingCity = existingByLabel.get(cityLabelIdentity(item.label));
     const dbConflicts = await findSourceConflicts(
       db,
       item.source_city_ids,

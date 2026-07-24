@@ -485,29 +485,50 @@ def post_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
                 json=payload,
                 timeout=SYNC_TIMEOUT_SECONDS,
             )
-            response.raise_for_status()
+
+            if not response.ok:
+                detail = (
+                    response.text
+                    .strip()
+                    .replace("\r", " ")
+                    .replace("\n", " ")
+                )[:1500]
+
+                raise RuntimeError(
+                    f"Worker HTTP {response.status_code}: "
+                    f"{detail or response.reason}"
+                )
 
             result = response.json()
+
             if not isinstance(result, dict) or not result.get("ok"):
-                raise RuntimeError(f"Unexpected Worker response: {result!r}")
+                raise RuntimeError(
+                    f"Unexpected Worker response: {result!r}"
+                )
 
             return result
 
-        except (requests.RequestException, ValueError, RuntimeError) as exc:
+        except (
+            requests.RequestException,
+            ValueError,
+            RuntimeError,
+        ) as exc:
             last_error = exc
 
             if attempt < SYNC_ATTEMPTS:
                 delay = attempt * 5
+
                 print(
                     f"Sync attempt {attempt} failed: {exc}. "
                     f"Retrying in {delay}s...",
                     file=sys.stderr,
                 )
+
                 time.sleep(delay)
 
-    raise RuntimeError(f"Could not synchronize with Worker: {last_error}")
-
-
+    raise RuntimeError(
+        f"Could not synchronize with Worker: {last_error}"
+    )
 
 def post_manual_operation_result(ok: bool, error: str = "") -> None:
     operation_id = os.environ.get("MANUAL_OPERATION_ID", "").strip()
@@ -535,84 +556,128 @@ def post_manual_operation_result(ok: bool, error: str = "") -> None:
     except Exception as exc:
         print(f"Could not report manual operation result: {exc}", file=sys.stderr)
 
+def print_city_sync_result(
+    city_result: dict[str, Any],
+) -> None:
+    print(
+        "[{city}] decision={decision} snapshot={snapshot} "
+        "active={active} stored={stored} incoming={incoming} "
+        "new={new} pending_run={pending}".format(
+            city=city_result.get("city_key", "?"),
+            decision=city_result.get("decision", "?"),
+            snapshot=city_result.get("snapshot_date", "?"),
+            active=city_result.get("active_date", "?"),
+            stored=city_result.get("stored_count", "?"),
+            incoming=city_result.get("incoming_count", "?"),
+            new=city_result.get("new_count", "?"),
+            pending=city_result.get(
+                "pending_consecutive_count",
+                "-",
+            ),
+        )
+    )
+
+    notification_error = city_result.get(
+        "notification_error"
+    )
+
+    if notification_error:
+        print(
+            f"[{city_result.get('city_key', '?')}] "
+            f"notification error: {notification_error}",
+            file=sys.stderr,
+        )
+
+
 def main() -> None:
     iran_now = datetime.now(IRAN_TZ)
     jalali_date, api_date = persian_api_date(iran_now)
 
     print(f"Fetching Jalali date: {jalali_date}")
 
-    # City-source discovery is never coupled to the scheduled fetch. It runs
-    # only through the administrator's explicit manual GitHub Actions request.
     cities = fetch_dynamic_cities()
 
     session = requests.Session()
-
-    # Do not inherit VPN/proxy environment variables when accessing the
-    # Mazandaran outage API.
     session.trust_env = False
 
-    city_snapshots: list[dict[str, Any]] = []
+    sync_failures: list[str] = []
+    synced_city_count = 0
 
     for city in cities:
-        rows, observations, snapshot_date = fetch_city(
-            session,
-            city,
-            api_date,
-            jalali_date,
-        )
+        city_key = str(city["key"])
 
-        print(
-            f"[{city['key']}] merged {len(rows)} logical outage block(s) "
-            f"from {len(city['source_city_ids'])} API source(s); "
-            f"snapshot_date={snapshot_date}, observations={len(observations)}."
-        )
+        try:
+            rows, observations, snapshot_date = fetch_city(
+                session,
+                city,
+                api_date,
+                jalali_date,
+            )
 
-        city_snapshots.append(
-            {
-                "city_key": city["key"],
+            print(
+                f"[{city_key}] merged {len(rows)} logical "
+                f"outage block(s) from "
+                f"{len(city['source_city_ids'])} API source(s); "
+                f"snapshot_date={snapshot_date}, "
+                f"observations={len(observations)}."
+            )
+
+            city_snapshot = {
+                "city_key": city_key,
                 "snapshot_date": snapshot_date,
                 "rows": rows,
                 "observations": observations,
                 "source_city_ids": city["source_city_ids"],
                 "sources_complete": True,
             }
+
+            payload = {
+                "source": (
+                    os.environ.get(
+                        "FETCH_SOURCE",
+                        "github-self-hosted-fetcher",
+                    ).strip()
+                    or "github-self-hosted-fetcher"
+                ),
+                "fetched_at": iran_now.isoformat(),
+                "jalali_date": jalali_date,
+                "cities": [city_snapshot],
+            }
+
+            result = post_snapshot(payload)
+
+            city_results = result.get("cities", [])
+
+            if not isinstance(city_results, list):
+                raise RuntimeError(
+                    "Worker response did not contain a cities list."
+                )
+
+            for city_result in city_results:
+                if isinstance(city_result, dict):
+                    print_city_sync_result(city_result)
+
+            synced_city_count += 1
+
+        except Exception as exc:
+            message = f"[{city_key}] sync failed: {exc}"
+            sync_failures.append(message)
+            print(message, file=sys.stderr)
+
+    print(
+        f"Worker synchronization completed for "
+        f"{synced_city_count}/{len(cities)} cities."
+    )
+
+    if sync_failures:
+        summary = " | ".join(sync_failures)
+
+        raise RuntimeError(
+            f"{len(sync_failures)} city synchronization(s) "
+            f"failed: {summary[:3000]}"
         )
-
-    payload = {
-        "source": os.environ.get("FETCH_SOURCE", "github-self-hosted-fetcher").strip()
-        or "github-self-hosted-fetcher",
-        "fetched_at": iran_now.isoformat(),
-        "jalali_date": jalali_date,
-        "cities": city_snapshots,
-    }
-
-    result = post_snapshot(payload)
-
-    for city_result in result.get("cities", []):
-        print(
-            "[{city}] decision={decision} snapshot={snapshot} active={active} "
-            "stored={stored} incoming={incoming} new={new} pending_run={pending}".format(
-                city=city_result.get("city_key", "?"),
-                decision=city_result.get("decision", "?"),
-                snapshot=city_result.get("snapshot_date", "?"),
-                active=city_result.get("active_date", "?"),
-                stored=city_result.get("stored_count", "?"),
-                incoming=city_result.get("incoming_count", "?"),
-                new=city_result.get("new_count", "?"),
-                pending=city_result.get("pending_consecutive_count", "-"),
-            )
-        )
-
-        notification_error = city_result.get("notification_error")
-        if notification_error:
-            print(
-                f"[{city_result.get('city_key', '?')}] "
-                f"notification error: {notification_error}",
-                file=sys.stderr,
-            )
 
     post_manual_operation_result(True)
-
 
 if __name__ == "__main__":
     try:

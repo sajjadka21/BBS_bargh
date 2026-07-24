@@ -322,6 +322,17 @@ def list_all_county_labels(
         context.close()
 
 
+def city_label_identity(value: object) -> str:
+    normalized = str(value or "")
+    normalized = normalized.replace("ي", "ی").replace("ك", "ک")
+
+    return re.sub(
+        r"[\s\u200c\u200d\u2060\u00ad_\-‐-‒–—―]+",
+        "",
+        normalized,
+    )
+
+
 def active_city_sources_by_label() -> dict[str, list[int]]:
     config = read_worker_config()
     rows = config.get("cities")
@@ -355,7 +366,7 @@ def active_city_sources_by_label() -> dict[str, list[int]]:
             }
         )
 
-        result[label] = ids
+        result[city_label_identity(label)] = ids
 
     return result
 
@@ -464,7 +475,7 @@ def run_all_discovery(
 
             if (
                 changes_only
-                and current.get(label) == ids
+                and current.get(city_label_identity(label)) == ids
             ):
                 print(
                     f"[discovery-all] "

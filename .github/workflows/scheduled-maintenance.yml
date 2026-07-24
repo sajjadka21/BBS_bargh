@@ -81,6 +81,7 @@ jobs:
           }
 
       - name: Fetch bill lookups
+        if: ${{ !cancelled() }}
         run: |
           $ErrorActionPreference = "Stop"
 
