@@ -11,6 +11,7 @@ import {
   CANCEL_BUTTON,
   CHANGE_CITY_BUTTON,
   MAIN_MENU_BUTTON,
+  NOTIFICATION_CENTER_BUTTON,
   PROVINCES_BUTTON,
   PERSONAL_ADDRESS_MODE_BUTTON,
   PERSONAL_NUMBER_MODE_BUTTON,
@@ -108,6 +109,7 @@ import {
   clearPersonalizationFlow,
   createNotificationBatch,
   deletePersonalOutageProfile,
+  getNotificationCenterItem,
   getAdminSystemStats,
   getChatSession,
   getNotificationBatch,
@@ -117,12 +119,18 @@ import {
   listAuthorizedPersonalProfilesByCity,
   listAuthorizedPersonalProfilesWithReminders,
   listAuthorizedTelegramUsers,
+  listCityNotificationSubscriptions,
   listCityOutages,
+  listNotificationCenterItems,
+  listPendingCityNotificationEvents,
   listSentPersonalChangeEventKeys,
   listSentReminderKeys,
   listSyncStatuses,
   listPersonalOutageProfiles,
   listSentPersonalNotificationProfileIds,
+  markNotificationCenterItemRead,
+  queueCityNotificationEvent,
+  recordCityNotificationDelivery,
   recordPasswordFailure,
   recordPersonalChangeDeliveries,
   recordPersonalNotificationDeliveries,
@@ -132,6 +140,7 @@ import {
   savePersonalOutageProfile,
   searchCityOutages,
   setChatSession,
+  setCityNotificationSubscription,
   setPersonalizationFlow,
   upsertTelegramUser,
 } from "./database";
@@ -141,7 +150,10 @@ import type {
   AuthorizedPersonalProfile,
   Env,
   InlineKeyboardMarkup,
+  NotificationCenterItem,
+  NotificationCenterPayload,
   OutageRow,
+  PendingCityNotificationEvent,
   PersonalMatchMode,
   PersonalOutageProfile,
   PersonalizationFlow,
@@ -158,6 +170,11 @@ const TELEGRAM_MESSAGE_LIMIT = 3500;
 const RESULTS_PER_MESSAGE = 3;
 const TEHRAN_TIME_ZONE = "Asia/Tehran";
 const SHOW_NEW_OUTAGES_PREFIX = "show_new:";
+const NOTIFICATION_CENTER_HOME_CALLBACK = "nc_home";
+const NOTIFICATION_CENTER_PROVINCES_CALLBACK = "nc_provinces";
+const NOTIFICATION_CENTER_PROVINCE_PREFIX = "nc_p:";
+const NOTIFICATION_CENTER_TOGGLE_PREFIX = "nc_t:";
+const NOTIFICATION_CENTER_ITEM_PREFIX = "nc_i:";
 const PERSONAL_ADD_CALLBACK = "personal_add";
 const PERSONAL_DASHBOARD_CALLBACK = "personal_dashboard";
 const PERSONAL_SHOW_PREFIX = "personal_show:";
@@ -2092,32 +2109,181 @@ export async function notifyNewOutages(
   cityLabel: string,
   rows: OutageRow[],
 ): Promise<void> {
-  const chatId = env.NOTIFY_CHAT_ID?.trim();
-  if (!chatId || rows.length === 0) {
+  if (rows.length === 0) {
     return;
   }
-  const batchId = await createNotificationBatch(env.DB, chatId, cityKey, rows);
-  const keyboard: InlineKeyboardMarkup = {
-    inline_keyboard: [
-      [{ text: "نمایش", callback_data: `${SHOW_NEW_OUTAGES_PREFIX}${batchId}` }],
-      [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
-    ],
-  };
-  const countText =
-    rows.length === 1
-      ? "یک خاموشی جدید ثبت شد."
-      : `${toPersianDigits(rows.length)} خاموشی جدید ثبت شد.`;
-  await sendMessage(
-    env,
-    chatId,
-    [
-      `⚡️ <b>خاموشی جدید در ${escapeHtml(cityLabel)}</b>`,
-      "",
-      countText,
-      "برای مشاهده جزئیات، دکمه زیر را بزنید.",
-    ].join("\n"),
-    keyboard,
+
+  // City-wide changes are queued and later aggregated per subscribed user.
+  // The legacy NOTIFY_CHAT_ID broadcast is intentionally not used.
+  void cityLabel;
+  const rowsByDate = new Map<string, OutageRow[]>();
+  for (const row of rows) {
+    const snapshotDate = row.outage_date.trim() || "unknown";
+    const current = rowsByDate.get(snapshotDate) ?? [];
+    current.push(row);
+    rowsByDate.set(snapshotDate, current);
+  }
+
+  for (const [snapshotDate, dateRows] of rowsByDate) {
+    const stableRows = [...dateRows].sort((left, right) =>
+      left.outage_key.localeCompare(right.outage_key),
+    );
+    const fingerprint = stableRows.map((row) =>
+      JSON.stringify({
+        key: row.outage_key,
+        address: normalizePersianText(row.address),
+        from: row.from_time,
+        to: row.to_time,
+        type: row.outage_type,
+        numbers: parseStoredStringArray(row.outage_numbers).sort(),
+      }),
+    );
+    const eventKey = await sha256Text(
+      ["city-notification", cityKey, snapshotDate, ...fingerprint].join(
+        "\u001f",
+      ),
+    );
+    await queueCityNotificationEvent(
+      env.DB,
+      eventKey,
+      cityKey,
+      snapshotDate,
+      "changed",
+      stableRows,
+    );
+  }
+}
+
+
+function mergePendingCityNotificationRows(
+  events: PendingCityNotificationEvent[],
+): OutageRow[] {
+  const rowsByKey = new Map<string, OutageRow>();
+  for (const event of events) {
+    for (const row of event.rows) {
+      rowsByKey.set(row.outage_key, row);
+    }
+  }
+  return [...rowsByKey.values()].sort((left, right) =>
+    left.outage_key.localeCompare(right.outage_key),
   );
+}
+
+export async function runScheduledCityNotifications(
+  env: Env,
+): Promise<{
+  usersNotified: number;
+  eventsDelivered: number;
+  errors: string[];
+}> {
+  const pending = await listPendingCityNotificationEvents(env.DB);
+  if (pending.length === 0) {
+    return { usersNotified: 0, eventsDelivered: 0, errors: [] };
+  }
+
+  const groupedByUser = new Map<string, PendingCityNotificationEvent[]>();
+  for (const event of pending) {
+    const current = groupedByUser.get(event.telegram_user_id) ?? [];
+    current.push(event);
+    groupedByUser.set(event.telegram_user_id, current);
+  }
+
+  let usersNotified = 0;
+  let eventsDelivered = 0;
+  const errors: string[] = [];
+
+  for (const [telegramUserId, userEvents] of groupedByUser) {
+    const firstEvent = userEvents[0];
+    if (!firstEvent) {
+      continue;
+    }
+
+    const eventsByCity = new Map<string, PendingCityNotificationEvent[]>();
+    for (const event of userEvents) {
+      const current = eventsByCity.get(event.city_key) ?? [];
+      current.push(event);
+      eventsByCity.set(event.city_key, current);
+    }
+
+    try {
+      const cities: NotificationCenterPayload["cities"] = [];
+      for (const [cityKey, cityEvents] of eventsByCity) {
+        const rows = mergePendingCityNotificationRows(cityEvents);
+        if (rows.length === 0) {
+          continue;
+        }
+        const city = cityByKey(cityKey);
+        const batchId = await createNotificationBatch(
+          env.DB,
+          firstEvent.chat_id,
+          cityKey,
+          rows,
+        );
+        cities.push({
+          cityKey,
+          cityLabel: city?.label ?? cityKey,
+          count: rows.length,
+          batchId,
+        });
+      }
+
+      if (cities.length === 0) {
+        continue;
+      }
+
+      const totalRows = cities.reduce((total, city) => total + city.count, 0);
+      const cityLines = cities.map(
+        (city) =>
+          `• <b>${escapeHtml(city.cityLabel)}</b>: ${toPersianDigits(city.count)} تغییر`,
+      );
+      const keyboardRows: InlineKeyboardMarkup["inline_keyboard"] = [
+        ...cities.map((city) => [
+          {
+            text: `👁 ${city.cityLabel.slice(0, 24)}`,
+            callback_data: `${SHOW_NEW_OUTAGES_PREFIX}${city.batchId}`,
+          },
+        ]),
+        [
+          {
+            text: "🔔 مرکز اعلان‌ها",
+            callback_data: NOTIFICATION_CENTER_HOME_CALLBACK,
+          },
+        ],
+        [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+      ];
+
+      await sendMessage(
+        env,
+        firstEvent.chat_id,
+        [
+          "🔔 <b>خلاصه تغییرات شهرهای انتخابی</b>",
+          "",
+          ...cityLines,
+          "",
+          `در مجموع ${toPersianDigits(totalRows)} مورد تازه یا تغییرکرده ثبت شده است.`,
+          "جزئیات هر شهر فقط با دکمه همان شهر نمایش داده می‌شود.",
+        ].join("\n"),
+        { inline_keyboard: keyboardRows },
+      );
+
+      await recordCityNotificationDelivery(
+        env.DB,
+        telegramUserId,
+        firstEvent.chat_id,
+        { cities },
+        userEvents.map((event) => event.event_key),
+      );
+      usersNotified += 1;
+      eventsDelivered += userEvents.length;
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Unknown Telegram error";
+      errors.push(`${telegramUserId}: ${message}`);
+      console.error("City notification delivery failed:", error);
+    }
+  }
+
+  return { usersNotified, eventsDelivered, errors };
 }
 
 function normalizeOutageNumber(value: string): string {
@@ -2792,6 +2958,352 @@ async function openProvinceCities(
     `🏙 <b>شهرهای استان ${escapeHtml(province.label)}</b>`,
     { inline_keyboard: rows },
   );
+}
+
+
+function notificationCenterItemLabel(
+  item: NotificationCenterItem,
+  index: number,
+): string {
+  const labels = item.payload.cities.map((city) => city.cityLabel);
+  const cityText =
+    labels.length <= 2
+      ? labels.join("، ")
+      : `${labels.slice(0, 2).join("، ")} و ${toPersianDigits(labels.length - 2)} شهر دیگر`;
+  return `${item.read_at ? "⚪️" : "🔵"} ${toPersianDigits(index + 1)}. ${cityText}`;
+}
+
+async function openNotificationCenter(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+): Promise<void> {
+  const [subscriptions, items] = await Promise.all([
+    listCityNotificationSubscriptions(env.DB, telegramUserId),
+    listNotificationCenterItems(env.DB, telegramUserId, 10),
+  ]);
+  const selectedLabels = subscriptions.map(
+    (subscription) =>
+      cityByKey(subscription.city_key)?.label ?? subscription.city_key,
+  );
+  const unreadCount = items.filter((item) => !item.read_at).length;
+
+  const text = [
+    "🔔 <b>مرکز اعلان‌ها</b>",
+    "",
+    selectedLabels.length > 0
+      ? `🏙 <b>شهرهای انتخابی:</b> ${escapeHtml(selectedLabels.join("، "))}`
+      : "🏙 هنوز شهری برای اعلان انتخاب نشده است.",
+    `📬 <b>اعلان‌های خوانده‌نشده:</b> ${toPersianDigits(unreadCount)}`,
+    "",
+    "وقتی برای شهرهای انتخابی تغییر تازه‌ای ثبت شود، خلاصه همه شهرها در یک پیام ارسال می‌شود.",
+  ].join("\n");
+
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = [
+    [
+      {
+        text: "🏙 مدیریت شهرهای اعلان",
+        callback_data: NOTIFICATION_CENTER_PROVINCES_CALLBACK,
+      },
+    ],
+  ];
+  items.forEach((item, index) => {
+    rows.push([
+      {
+        text: notificationCenterItemLabel(item, index).slice(0, 60),
+        callback_data: `${NOTIFICATION_CENTER_ITEM_PREFIX}${item.id}`,
+      },
+    ]);
+  });
+  rows.push([
+    {
+      text: "🔄 تازه‌سازی",
+      callback_data: NOTIFICATION_CENTER_HOME_CALLBACK,
+    },
+  ]);
+  rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+
+  await sendMessage(env, chatId, text, { inline_keyboard: rows });
+}
+
+async function openNotificationSubscriptionProvinces(
+  env: Env,
+  chatId: string,
+): Promise<void> {
+  const provinces = await listActiveProvinces(env.DB);
+  if (provinces.length === 0) {
+    await sendMessage(env, chatId, "هنوز استان فعالی ثبت نشده است.");
+    return;
+  }
+
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = [];
+  for (let index = 0; index < provinces.length; index += 2) {
+    rows.push(
+      provinces.slice(index, index + 2).map((province) => ({
+        text: `🗺 ${province.label}`,
+        callback_data: `${NOTIFICATION_CENTER_PROVINCE_PREFIX}${province.key}`,
+      })),
+    );
+  }
+  rows.push([
+    {
+      text: "⬅️ مرکز اعلان‌ها",
+      callback_data: NOTIFICATION_CENTER_HOME_CALLBACK,
+    },
+  ]);
+  rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "🏙 <b>انتخاب شهرهای اعلان</b>",
+      "",
+      "ابتدا استان را انتخاب کنید. می‌توانید چند شهر را هم‌زمان فعال کنید.",
+    ].join("\n"),
+    { inline_keyboard: rows },
+  );
+}
+
+async function openNotificationProvinceCities(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+  provinceKey: string,
+): Promise<void> {
+  const [province, cities, subscriptions] = await Promise.all([
+    getProvince(env.DB, provinceKey),
+    listActiveCitiesByProvince(env.DB, provinceKey),
+    listCityNotificationSubscriptions(env.DB, telegramUserId),
+  ]);
+  if (!province || province.is_active !== 1) {
+    await sendMessage(env, chatId, "این استان فعال نیست یا پیدا نشد.");
+    return;
+  }
+
+  const selected = new Set(
+    subscriptions.map((subscription) => subscription.city_key),
+  );
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = [];
+  for (let index = 0; index < cities.length; index += 2) {
+    rows.push(
+      cities.slice(index, index + 2).map((city) => ({
+        text: `${selected.has(city.key) ? "✅" : "◻️"} ${city.label}`,
+        callback_data: `${NOTIFICATION_CENTER_TOGGLE_PREFIX}${city.key}`,
+      })),
+    );
+  }
+  rows.push([
+    {
+      text: "⬅️ استان‌ها",
+      callback_data: NOTIFICATION_CENTER_PROVINCES_CALLBACK,
+    },
+  ]);
+  rows.push([
+    {
+      text: "🔔 مرکز اعلان‌ها",
+      callback_data: NOTIFICATION_CENTER_HOME_CALLBACK,
+    },
+  ]);
+
+  await sendMessage(
+    env,
+    chatId,
+    [
+      `🏙 <b>شهرهای استان ${escapeHtml(province.label)}</b>`,
+      "",
+      "با زدن نام هر شهر، اعلان آن فعال یا غیرفعال می‌شود.",
+    ].join("\n"),
+    { inline_keyboard: rows },
+  );
+}
+
+async function showNotificationCenterItem(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+  notificationId: string,
+): Promise<void> {
+  const item = await getNotificationCenterItem(
+    env.DB,
+    telegramUserId,
+    notificationId,
+  );
+  if (!item || item.chat_id !== chatId) {
+    await sendMessage(
+      env,
+      chatId,
+      "این اعلان دیگر در دسترس نیست یا متعلق به این حساب نیست.",
+    );
+    return;
+  }
+
+  await markNotificationCenterItemRead(
+    env.DB,
+    telegramUserId,
+    notificationId,
+  );
+  const cityLines = item.payload.cities.map(
+    (city) =>
+      `• <b>${escapeHtml(city.cityLabel)}</b>: ${toPersianDigits(city.count)} تغییر`,
+  );
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = [
+    ...item.payload.cities.map((city) => [
+      {
+        text: `👁 ${city.cityLabel.slice(0, 24)}`,
+        callback_data: `${SHOW_NEW_OUTAGES_PREFIX}${city.batchId}`,
+      },
+    ]),
+    [
+      {
+        text: "⬅️ مرکز اعلان‌ها",
+        callback_data: NOTIFICATION_CENTER_HOME_CALLBACK,
+      },
+    ],
+    [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+  ];
+
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "📬 <b>جزئیات اعلان تجمیعی</b>",
+      "",
+      ...cityLines,
+      "",
+      "برای دیدن خاموشی‌های هر شهر، دکمه همان شهر را بزنید.",
+    ].join("\n"),
+    { inline_keyboard: rows },
+  );
+}
+
+async function handleNotificationCenterCallback(
+  env: Env,
+  callbackQuery: TelegramCallbackQuery,
+  chatId: string,
+  data: string,
+): Promise<boolean> {
+  const isAction =
+    data === NOTIFICATION_CENTER_HOME_CALLBACK ||
+    data === NOTIFICATION_CENTER_PROVINCES_CALLBACK ||
+    data.startsWith(NOTIFICATION_CENTER_PROVINCE_PREFIX) ||
+    data.startsWith(NOTIFICATION_CENTER_TOGGLE_PREFIX) ||
+    data.startsWith(NOTIFICATION_CENTER_ITEM_PREFIX);
+  if (!isAction) {
+    return false;
+  }
+
+  const telegramUser = callbackQuery.from;
+  const telegramUserId = telegramUser ? String(telegramUser.id) : null;
+  const message = callbackQuery.message;
+  if (
+    !telegramUser ||
+    !telegramUserId ||
+    !message ||
+    !isPrivateConversation(message, telegramUser)
+  ) {
+    await answerCallbackQuery(
+      env,
+      callbackQuery.id,
+      "مرکز اعلان‌ها فقط در گفت‌وگوی خصوصی فعال است.",
+      true,
+    );
+    return true;
+  }
+
+  if (data === NOTIFICATION_CENTER_HOME_CALLBACK) {
+    await answerCallbackQuery(env, callbackQuery.id, "مرکز اعلان‌ها");
+    await openNotificationCenter(env, chatId, telegramUserId);
+    return true;
+  }
+
+  if (data === NOTIFICATION_CENTER_PROVINCES_CALLBACK) {
+    await answerCallbackQuery(env, callbackQuery.id, "انتخاب استان");
+    await openNotificationSubscriptionProvinces(env, chatId);
+    return true;
+  }
+
+  if (data.startsWith(NOTIFICATION_CENTER_ITEM_PREFIX)) {
+    const notificationId = data.slice(NOTIFICATION_CENTER_ITEM_PREFIX.length);
+    if (!/^[a-f0-9]{32}$/i.test(notificationId)) {
+      await answerCallbackQuery(
+        env,
+        callbackQuery.id,
+        "شناسه اعلان نامعتبر است.",
+        true,
+      );
+      return true;
+    }
+    await answerCallbackQuery(env, callbackQuery.id, "در حال نمایش…");
+    await showNotificationCenterItem(
+      env,
+      chatId,
+      telegramUserId,
+      notificationId,
+    );
+    return true;
+  }
+
+  if (data.startsWith(NOTIFICATION_CENTER_PROVINCE_PREFIX)) {
+    const provinceKey = data.slice(
+      NOTIFICATION_CENTER_PROVINCE_PREFIX.length,
+    );
+    if (!/^[a-z0-9_-]{1,40}$/i.test(provinceKey)) {
+      await answerCallbackQuery(
+        env,
+        callbackQuery.id,
+        "شناسه استان نامعتبر است.",
+        true,
+      );
+      return true;
+    }
+    await answerCallbackQuery(env, callbackQuery.id, "انتخاب شهر");
+    await openNotificationProvinceCities(
+      env,
+      chatId,
+      telegramUserId,
+      provinceKey,
+    );
+    return true;
+  }
+
+  const cityKey = data.slice(NOTIFICATION_CENTER_TOGGLE_PREFIX.length);
+  const city = cityByKey(cityKey);
+  if (!city) {
+    await answerCallbackQuery(
+      env,
+      callbackQuery.id,
+      "این شهر فعال نیست یا پیدا نشد.",
+      true,
+    );
+    return true;
+  }
+  const subscriptions = await listCityNotificationSubscriptions(
+    env.DB,
+    telegramUserId,
+  );
+  const isSelected = subscriptions.some(
+    (subscription) => subscription.city_key === cityKey,
+  );
+  await setCityNotificationSubscription(
+    env.DB,
+    telegramUserId,
+    chatId,
+    cityKey,
+    !isSelected,
+  );
+  await answerCallbackQuery(
+    env,
+    callbackQuery.id,
+    isSelected ? "اعلان شهر غیرفعال شد." : "اعلان شهر فعال شد.",
+  );
+  await openNotificationProvinceCities(
+    env,
+    chatId,
+    telegramUserId,
+    city.province_key ?? "mazandaran",
+  );
+  return true;
 }
 
 function profileModeLabel(mode: PersonalMatchMode): string {
@@ -3917,6 +4429,16 @@ async function handleCallbackQuery(
     await upsertTelegramUser(env.DB, telegramUser, chatId);
   }
   if (await handleShowNewCallback(env, callbackQuery, chatId, data)) {
+    return;
+  }
+  if (
+    await handleNotificationCenterCallback(
+      env,
+      callbackQuery,
+      chatId,
+      data,
+    )
+  ) {
     return;
   }
 
@@ -5406,6 +5928,28 @@ async function handleTextMessage(
 
   if (text === SUPPORT_BUTTON) {
     await openSupportHome(env, chatId);
+    return;
+  }
+
+  if (text === NOTIFICATION_CENTER_BUTTON) {
+    if (!telegramUser || !telegramUserId) {
+      await sendMessage(
+        env,
+        chatId,
+        "شناسه کاربر تلگرام در این پیام در دسترس نیست.",
+        mainMenuFor(env, telegramUserId),
+      );
+      return;
+    }
+    if (!isPrivateConversation(message, telegramUser)) {
+      await sendMessage(
+        env,
+        chatId,
+        "مرکز اعلان‌ها فقط در گفت‌وگوی خصوصی فعال است.",
+      );
+      return;
+    }
+    await openNotificationCenter(env, chatId, telegramUserId);
     return;
   }
 

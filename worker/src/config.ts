@@ -41,6 +41,7 @@ export function getRuntimeCities(): CityConfig[] {
 export const CITIES = runtimeCities;
 export const PROVINCES_BUTTON = "🗺 استان‌ها";
 export const PERSONAL_OUTAGE_BUTTON = "⚡ خاموشی من";
+export const NOTIFICATION_CENTER_BUTTON = "🔔 مرکز اعلان‌ها";
 export const SPECIAL_LOOKUP_BUTTON = "🧾 قبض من";
 export const SUPPORT_BUTTON = "💛 حمایت از پروژه";
 export const ADMIN_PANEL_BUTTON = "🛡 مدیریت";
@@ -85,7 +86,7 @@ export function mainMenuKeyboard(isAdmin = false): ReplyKeyboardMarkup {
   const keyboard: ReplyKeyboardMarkup["keyboard"] = [
     [{ text: PROVINCES_BUTTON }],
     [{ text: PERSONAL_OUTAGE_BUTTON }, { text: SPECIAL_LOOKUP_BUTTON }],
-    [{ text: SUPPORT_BUTTON }],
+    [{ text: NOTIFICATION_CENTER_BUTTON }, { text: SUPPORT_BUTTON }],
   ];
   if (isAdmin) keyboard.push([{ text: ADMIN_PANEL_BUTTON }]);
   return {

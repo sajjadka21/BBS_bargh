@@ -508,6 +508,30 @@ function mergeIncomingWithStored(
   });
 }
 
+function normalizedOutageComparableSignature(
+  row: NormalizedOutage,
+): string {
+  return JSON.stringify({
+    address: normalizePersianText(row.address),
+    type: row.outageType,
+    from: row.fromTime,
+    to: row.toTime,
+    date: row.outageDate,
+    numbers: [...row.outageNumbers].sort(),
+  });
+}
+
+function storedOutageComparableSignature(row: OutageRow): string {
+  return JSON.stringify({
+    address: normalizePersianText(row.address),
+    type: row.outage_type,
+    from: row.from_time,
+    to: row.to_time,
+    date: row.outage_date,
+    numbers: parseStoredIdentifierArray(row.outage_numbers).sort(),
+  });
+}
+
 function toDatabaseRow(row: NormalizedOutage): OutageRow {
   return {
     city_key: row.cityKey,
@@ -731,8 +755,19 @@ export async function synchronizeSnapshots(
       if (dateOrder === 0) {
         // Same-date deltas update active rows only. A future pending date stays
         // intact until it becomes eligible for activation.
-        const storedKeys = new Set(storedRows.map((row) => row.outage_key));
+        const storedByKey = new Map(
+          storedRows.map((row) => [row.outage_key, row] as const),
+        );
+        const storedKeys = new Set(storedByKey.keys());
         const newRows = rows.filter((row) => !storedKeys.has(row.outageKey));
+        const changedRows = rows.filter((row) => {
+          const stored = storedByKey.get(row.outageKey);
+          return (
+            !stored ||
+            normalizedOutageComparableSignature(row) !==
+              storedOutageComparableSignature(stored)
+          );
+        });
         const mergedIncoming = mergeIncomingWithStored(rows, storedRows);
         const totalRowCount = new Set([
           ...storedRows.map((row) => row.outage_key),
@@ -752,7 +787,7 @@ export async function synchronizeSnapshots(
           env,
           city.key,
           city.label,
-          newRows,
+          changedRows,
         );
         const activeRowsByKey = new Map(
           storedRows.map((row) => [row.outage_key, row]),

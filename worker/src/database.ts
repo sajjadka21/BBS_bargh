@@ -3,12 +3,16 @@ import type {
   AdminSystemStats,
   AuthorizedPersonalProfile,
   ChatSession,
+  CityNotificationSubscription,
   CitySyncStatus,
   D1Database,
   NormalizedOutage,
   NormalizedOutageObservation,
   NotificationBatch,
+  NotificationCenterItem,
+  NotificationCenterPayload,
   OutageRow,
+  PendingCityNotificationEvent,
   PendingCitySnapshot,
   PasswordFailureState,
   PersonalOutageProfile,
@@ -24,6 +28,26 @@ interface NotificationBatchRecord {
   city_key: string;
   rows_json: string;
   created_at: string;
+}
+
+interface PendingCityNotificationEventRecord {
+  telegram_user_id: string;
+  chat_id: string;
+  event_key: string;
+  city_key: string;
+  snapshot_date: string;
+  change_type: string;
+  rows_json: string;
+  created_at: string;
+}
+
+interface NotificationCenterItemRecord {
+  id: string;
+  telegram_user_id: string;
+  chat_id: string;
+  payload_json: string;
+  created_at: string;
+  read_at: string | null;
 }
 
 const OUTAGE_COLUMNS =
@@ -112,6 +136,18 @@ function cleanupStatements(db: D1Database) {
     db.prepare(
       "DELETE FROM notification_batches " +
         "WHERE julianday(created_at) < julianday('now', '-14 days')",
+    ),
+    db.prepare(
+      "DELETE FROM notification_center_items " +
+        "WHERE julianday(created_at) < julianday('now', '-14 days')",
+    ),
+    db.prepare(
+      "DELETE FROM city_notification_deliveries " +
+        "WHERE julianday(sent_at) < julianday('now', '-90 days')",
+    ),
+    db.prepare(
+      "DELETE FROM city_notification_events " +
+        "WHERE julianday(created_at) < julianday('now', '-30 days')",
     ),
     db.prepare(
       "DELETE FROM personal_outage_notifications " +
@@ -562,6 +598,260 @@ export async function getNotificationBatch(
     rows: parsed as OutageRow[],
     createdAt: record.created_at,
   };
+}
+
+function parseOutageRowsJson(value: string): OutageRow[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) {
+    return null;
+  }
+  return parsed as OutageRow[];
+}
+
+function parseNotificationCenterPayload(
+  value: string,
+): NotificationCenterPayload | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return null;
+  }
+  const cities = (parsed as { cities?: unknown }).cities;
+  if (!Array.isArray(cities)) {
+    return null;
+  }
+  return parsed as NotificationCenterPayload;
+}
+
+export async function listCityNotificationSubscriptions(
+  db: D1Database,
+  telegramUserId: string,
+): Promise<CityNotificationSubscription[]> {
+  const result = await db
+    .prepare(
+      "SELECT telegram_user_id, chat_id, city_key, created_at, updated_at " +
+        "FROM user_city_subscriptions WHERE telegram_user_id = ? " +
+        "ORDER BY created_at, city_key",
+    )
+    .bind(telegramUserId)
+    .all<CityNotificationSubscription>();
+  return result.results;
+}
+
+export async function setCityNotificationSubscription(
+  db: D1Database,
+  telegramUserId: string,
+  chatId: string,
+  cityKey: string,
+  enabled: boolean,
+): Promise<void> {
+  if (enabled) {
+    const now = new Date().toISOString();
+    await db
+      .prepare(
+        "INSERT INTO user_city_subscriptions " +
+          "(telegram_user_id, chat_id, city_key, created_at, updated_at) " +
+          "VALUES (?, ?, ?, ?, ?) " +
+          "ON CONFLICT(telegram_user_id, city_key) DO UPDATE SET " +
+          "chat_id = excluded.chat_id, updated_at = excluded.updated_at",
+      )
+      .bind(telegramUserId, chatId, cityKey, now, now)
+      .run();
+    return;
+  }
+
+  await db
+    .prepare(
+      "DELETE FROM user_city_subscriptions " +
+        "WHERE telegram_user_id = ? AND city_key = ?",
+    )
+    .bind(telegramUserId, cityKey)
+    .run();
+}
+
+export async function queueCityNotificationEvent(
+  db: D1Database,
+  eventKey: string,
+  cityKey: string,
+  snapshotDate: string,
+  changeType: string,
+  rows: OutageRow[],
+): Promise<boolean> {
+  if (rows.length === 0) {
+    return false;
+  }
+  const result = await db
+    .prepare(
+      "INSERT OR IGNORE INTO city_notification_events " +
+        "(event_key, city_key, snapshot_date, change_type, rows_json, created_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(
+      eventKey,
+      cityKey,
+      snapshotDate,
+      changeType,
+      JSON.stringify(rows),
+      new Date().toISOString(),
+    )
+    .run();
+  return (result.meta.changes ?? 0) > 0;
+}
+
+export async function listPendingCityNotificationEvents(
+  db: D1Database,
+  limit = 1000,
+): Promise<PendingCityNotificationEvent[]> {
+  const result = await db
+    .prepare(
+      "SELECT s.telegram_user_id, s.chat_id, e.event_key, e.city_key, " +
+        "e.snapshot_date, e.change_type, e.rows_json, e.created_at " +
+        "FROM user_city_subscriptions s " +
+        "JOIN city_notification_events e ON e.city_key = s.city_key " +
+        "LEFT JOIN city_notification_deliveries d " +
+        "ON d.telegram_user_id = s.telegram_user_id " +
+        "AND d.event_key = e.event_key " +
+        "WHERE d.event_key IS NULL " +
+        "AND julianday(e.created_at) >= julianday(s.created_at) " +
+        "AND julianday(e.created_at) >= julianday('now', '-14 days') " +
+        "ORDER BY s.telegram_user_id, e.created_at, e.event_key LIMIT ?",
+    )
+    .bind(Math.max(1, Math.min(5000, limit)))
+    .all<PendingCityNotificationEventRecord>();
+
+  const parsed: PendingCityNotificationEvent[] = [];
+  for (const row of result.results) {
+    const rows = parseOutageRowsJson(row.rows_json);
+    if (!rows || rows.length === 0) {
+      continue;
+    }
+    parsed.push({
+      telegram_user_id: row.telegram_user_id,
+      chat_id: row.chat_id,
+      event_key: row.event_key,
+      city_key: row.city_key,
+      snapshot_date: row.snapshot_date,
+      change_type: row.change_type,
+      rows,
+      created_at: row.created_at,
+    });
+  }
+  return parsed;
+}
+
+export async function recordCityNotificationDelivery(
+  db: D1Database,
+  telegramUserId: string,
+  chatId: string,
+  payload: NotificationCenterPayload,
+  eventKeys: string[],
+): Promise<string> {
+  const notificationId = crypto.randomUUID().replaceAll("-", "");
+  const createdAt = new Date().toISOString();
+  const uniqueEventKeys = [...new Set(eventKeys)];
+
+  await db.batch([
+    db
+      .prepare(
+        "INSERT INTO notification_center_items " +
+          "(id, telegram_user_id, chat_id, payload_json, created_at, read_at) " +
+          "VALUES (?, ?, ?, ?, ?, NULL)",
+      )
+      .bind(
+        notificationId,
+        telegramUserId,
+        chatId,
+        JSON.stringify(payload),
+        createdAt,
+      ),
+    ...uniqueEventKeys.map((eventKey) =>
+      db
+        .prepare(
+          "INSERT OR IGNORE INTO city_notification_deliveries " +
+            "(telegram_user_id, event_key, notification_id, sent_at) " +
+            "VALUES (?, ?, ?, ?)",
+        )
+        .bind(telegramUserId, eventKey, notificationId, createdAt),
+    ),
+  ]);
+
+  return notificationId;
+}
+
+function notificationCenterItemFromRecord(
+  record: NotificationCenterItemRecord,
+): NotificationCenterItem | null {
+  const payload = parseNotificationCenterPayload(record.payload_json);
+  if (!payload) {
+    return null;
+  }
+  return {
+    id: record.id,
+    telegram_user_id: record.telegram_user_id,
+    chat_id: record.chat_id,
+    payload,
+    created_at: record.created_at,
+    read_at: record.read_at,
+  };
+}
+
+export async function listNotificationCenterItems(
+  db: D1Database,
+  telegramUserId: string,
+  limit = 10,
+): Promise<NotificationCenterItem[]> {
+  const result = await db
+    .prepare(
+      "SELECT id, telegram_user_id, chat_id, payload_json, created_at, read_at " +
+        "FROM notification_center_items WHERE telegram_user_id = ? " +
+        "AND julianday(created_at) >= julianday('now', '-14 days') " +
+        "ORDER BY created_at DESC LIMIT ?",
+    )
+    .bind(telegramUserId, Math.max(1, Math.min(20, limit)))
+    .all<NotificationCenterItemRecord>();
+
+  return result.results
+    .map(notificationCenterItemFromRecord)
+    .filter((item): item is NotificationCenterItem => item !== null);
+}
+
+export async function getNotificationCenterItem(
+  db: D1Database,
+  telegramUserId: string,
+  notificationId: string,
+): Promise<NotificationCenterItem | null> {
+  const record = await db
+    .prepare(
+      "SELECT id, telegram_user_id, chat_id, payload_json, created_at, read_at " +
+        "FROM notification_center_items " +
+        "WHERE telegram_user_id = ? AND id = ?",
+    )
+    .bind(telegramUserId, notificationId)
+    .first<NotificationCenterItemRecord>();
+  return record ? notificationCenterItemFromRecord(record) : null;
+}
+
+export async function markNotificationCenterItemRead(
+  db: D1Database,
+  telegramUserId: string,
+  notificationId: string,
+): Promise<void> {
+  await db
+    .prepare(
+      "UPDATE notification_center_items SET read_at = COALESCE(read_at, ?) " +
+        "WHERE telegram_user_id = ? AND id = ?",
+    )
+    .bind(new Date().toISOString(), telegramUserId, notificationId)
+    .run();
 }
 
 export async function listSyncStatuses(
@@ -1192,6 +1482,18 @@ export async function runDatabaseMaintenance(
     db.prepare(
       "DELETE FROM notification_batches " +
         "WHERE julianday(created_at) < julianday('now', '-14 days')",
+    ),
+    db.prepare(
+      "DELETE FROM notification_center_items " +
+        "WHERE julianday(created_at) < julianday('now', '-14 days')",
+    ),
+    db.prepare(
+      "DELETE FROM city_notification_deliveries " +
+        "WHERE julianday(sent_at) < julianday('now', '-90 days')",
+    ),
+    db.prepare(
+      "DELETE FROM city_notification_events " +
+        "WHERE julianday(created_at) < julianday('now', '-30 days')",
     ),
     db.prepare(
       "DELETE FROM personal_outage_notifications " +
