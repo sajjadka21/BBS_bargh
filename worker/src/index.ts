@@ -237,7 +237,7 @@ function manualOperationLabel(
   }
 
   if (operationType === "fetch_special") {
-    return "بروزرسانی استعلام‌های ویژه برق‌من";
+    return "بروزرسانی قبض‌های فعال";
   }
 
   if (operationType === "discover_pending") {
