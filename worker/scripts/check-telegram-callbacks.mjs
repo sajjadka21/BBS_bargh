@@ -74,6 +74,46 @@ requireOccurrences(
   "admin menu button wiring",
 );
 
+requireText(
+  config,
+  'NOTIFICATION_CENTER_BUTTON = "🔔 مرکز اعلان‌ها"',
+  "notification center button",
+);
+requireOccurrences(
+  config,
+  "NOTIFICATION_CENTER_BUTTON",
+  2,
+  "notification center button wiring",
+);
+
+for (const callback of [
+  "NOTIFICATION_CENTER_HOME_CALLBACK",
+  "NOTIFICATION_CENTER_PROVINCES_CALLBACK",
+  "NOTIFICATION_CENTER_PROVINCE_PREFIX",
+  "NOTIFICATION_CENTER_TOGGLE_PREFIX",
+  "NOTIFICATION_CENTER_ITEM_PREFIX",
+]) {
+  requireOccurrences(
+    telegram,
+    callback,
+    3,
+    "notification center callback wiring",
+  );
+}
+
+requireOccurrences(
+  indexSource,
+  "runScheduledCityNotifications",
+  2,
+  "scheduled city notifications",
+);
+
+if (telegram.includes("env.NOTIFY_CHAT_ID?.trim()")) {
+  errors.push(
+    "legacy city-wide NOTIFY_CHAT_ID broadcast still exists",
+  );
+}
+
 const adminCallbacks = [
   "ADMIN_UPDATES_CALLBACK",
   "ADMIN_UPDATE_STATUS_CALLBACK",

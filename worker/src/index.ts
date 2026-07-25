@@ -18,6 +18,7 @@ import {
   handleTelegramUpdate,
   notifyAdminProviderHealth,
   notifySpecialOutageChanges,
+  runScheduledCityNotifications,
   runScheduledPersonalReminders,
   runScheduledSpecialReminders,
   setTelegramWebhook,
@@ -685,11 +686,13 @@ export default {
     }
     ctx.waitUntil(
       Promise.all([
+        runScheduledCityNotifications(env),
         runScheduledPersonalReminders(env),
         runScheduledSpecialReminders(env),
         notifyAdminWaitingManualOperations(env),
       ]).then(
         ([
+          cityNotifications,
           personal,
           special,
           waitingOperations,
@@ -697,6 +700,7 @@ export default {
           console.log(
             "Scheduled checks completed",
             {
+              cityNotifications,
               personal,
               special,
               waitingOperations,

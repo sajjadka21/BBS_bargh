@@ -142,6 +142,46 @@ export interface NotificationBatch {
   createdAt: string;
 }
 
+
+export interface CityNotificationSubscription {
+  telegram_user_id: string;
+  chat_id: string;
+  city_key: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PendingCityNotificationEvent {
+  telegram_user_id: string;
+  chat_id: string;
+  event_key: string;
+  city_key: string;
+  snapshot_date: string;
+  change_type: string;
+  rows: OutageRow[];
+  created_at: string;
+}
+
+export interface NotificationCenterCityEntry {
+  cityKey: string;
+  cityLabel: string;
+  count: number;
+  batchId: string;
+}
+
+export interface NotificationCenterPayload {
+  cities: NotificationCenterCityEntry[];
+}
+
+export interface NotificationCenterItem {
+  id: string;
+  telegram_user_id: string;
+  chat_id: string;
+  payload: NotificationCenterPayload;
+  created_at: string;
+  read_at: string | null;
+}
+
 export interface ChatSession {
   chat_id: string;
   selected_city: string | null;
