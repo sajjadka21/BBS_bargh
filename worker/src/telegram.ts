@@ -2552,27 +2552,20 @@ export async function notifySpecialOutageChanges(
   let eventsRecorded = 0;
   const errors: string[] = [];
   for (const change of changes) {
-    const heading = change.eventType === "initial"
-      ? "🧾 <b>برنامه خاموشی قبض ثبت شد</b>"
-      : change.eventType === "cleared"
-        ? "✅ <b>برنامه خاموشی قبض حذف شد</b>"
-        : "🔄 <b>برنامه خاموشی قبض تغییر کرد</b>";
-    const blocks = change.current.length > 0
-      ? change.current.map(formatSpecialOutageBlock)
-      : ["در آخرین استعلام، خاموشی برنامه‌ریزی‌شده‌ای گزارش نشد."];
     try {
-      await sendBlocks(
+      await sendMessage(
         env,
         change.request.chat_id,
         [
-          heading,
-          `🏷 <b>${escapeHtml(change.request.request_label)}</b>`,
-          ...blocks,
-        ],
+          `🧾 <b>نتیجه قبض «${escapeHtml(change.request.request_label)}» به‌روزرسانی شد</b>`,
+          "",
+          "اطلاعات جدیدی برای این قبض ثبت شده است.",
+          "جزئیات فقط برای صاحب قبض و پس از زدن دکمه زیر نمایش داده می‌شود.",
+        ].join("\n"),
         {
           inline_keyboard: [
             [{
-              text: "🔎 مشاهده آخرین نتیجه",
+              text: "👁 نمایش نتیجه",
               callback_data: `${SPECIAL_VIEW_PREFIX}${change.request.request_id}`,
             }],
             [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
@@ -2607,15 +2600,37 @@ export async function runScheduledSpecialReminders(
   for (const [telegramUserId, items] of grouped) {
     const first = items[0];
     if (!first) continue;
+
+    const uniqueRequests = new Map<string, (typeof items)[number]["request"]>();
+    for (const item of items) {
+      uniqueRequests.set(item.request.request_id, item.request);
+    }
+
+    const labels = [...uniqueRequests.values()].map(
+      (request) => `• ${escapeHtml(request.request_label)}`,
+    );
+    const keyboardRows: InlineKeyboardMarkup["inline_keyboard"] = [
+      ...[...uniqueRequests.values()].map((request) => [{
+        text: `👁 ${request.request_label.slice(0, 24)}`,
+        callback_data: `${SPECIAL_VIEW_PREFIX}${request.request_id}`,
+      }]),
+      [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+    ];
+
     try {
-      await sendBlocks(env, first.request.chat_id, [
-        "⏰ <b>یادآوری خاموشی قبض</b>",
-        ...items.map((item) => [
-          `🏷 <b>${escapeHtml(item.request.request_label)}</b>`,
-          formatSpecialOutageBlock(item.outage),
-          `⌛️ شروع حدود ${toPersianDigits(item.minutes_until)} دقیقه دیگر`,
-        ].join("\n")),
-      ]);
+      await sendMessage(
+        env,
+        first.request.chat_id,
+        [
+          "⏰ <b>یادآوری جدید برای قبض من</b>",
+          "",
+          "برای قبض‌های زیر یادآوری جدید ثبت شده است:",
+          ...labels,
+          "",
+          "زمان، آدرس و سایر جزئیات فقط پس از انتخاب قبض نمایش داده می‌شود.",
+        ].join("\n"),
+        { inline_keyboard: keyboardRows },
+      );
       for (const item of items) {
         await recordSpecialReminder(
           env.DB,
