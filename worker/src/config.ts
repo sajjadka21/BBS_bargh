@@ -41,14 +41,14 @@ export function getRuntimeCities(): CityConfig[] {
 export const CITIES = runtimeCities;
 export const PROVINCES_BUTTON = "🗺 استان‌ها";
 export const PERSONAL_OUTAGE_BUTTON = "⚡ خاموشی من";
-export const SPECIAL_LOOKUP_BUTTON = "⭐ استعلام ویژه";
+export const SPECIAL_LOOKUP_BUTTON = "🧾 قبض من";
 export const SUPPORT_BUTTON = "💛 حمایت از پروژه";
 export const ADMIN_PANEL_BUTTON = "🛡 مدیریت";
 export const ADMIN_STATUS_BUTTON = "📊 وضعیت سامانه";
 export const ADMIN_USERS_BUTTON = "👥 مدیریت کاربران";
 export const ADMIN_CITIES_BUTTON = "🏙 مدیریت شهرها";
 export const ADMIN_UPDATES_BUTTON = "🔄 مرکز بروزرسانی";
-export const ADMIN_SPECIAL_REQUESTS_BUTTON = "⭐ درخواست‌های ویژه";
+export const ADMIN_SPECIAL_REQUESTS_BUTTON = "🧾 درخواست‌های قبض من";
 export const ADMIN_ADD_CITY_BUTTON = "➕ افزودن شهر";
 export const ADMIN_AUTO_SOURCE_BUTTON = "🔎 کشف خودکار شماره‌ها";
 export const ADMIN_MANUAL_SOURCE_BUTTON = "⌨️ ورود دستی شماره‌ها";

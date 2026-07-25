@@ -260,6 +260,35 @@ export async function listUserSpecialLookupRequests(
   return result.results;
 }
 
+export async function deleteUserSpecialLookupRequest(
+  db: D1Database,
+  requestId: string,
+  telegramUserId: string,
+): Promise<boolean> {
+  const owned = await db.prepare(
+    "SELECT request_id FROM special_lookup_requests " +
+      "WHERE request_id = ? AND telegram_user_id = ?",
+  ).bind(requestId, telegramUserId).first<{ request_id: string }>();
+  if (!owned) return false;
+
+  await db.batch([
+    db.prepare(
+      "DELETE FROM special_outage_reminders WHERE request_id = ?",
+    ).bind(requestId),
+    db.prepare(
+      "DELETE FROM special_outage_change_events WHERE request_id = ?",
+    ).bind(requestId),
+    db.prepare(
+      "DELETE FROM special_outage_results WHERE request_id = ?",
+    ).bind(requestId),
+    db.prepare(
+      "DELETE FROM special_lookup_requests " +
+        "WHERE request_id = ? AND telegram_user_id = ?",
+    ).bind(requestId, telegramUserId),
+  ]);
+  return true;
+}
+
 export async function decideSpecialLookupRequest(
   db: D1Database,
   requestId: string,

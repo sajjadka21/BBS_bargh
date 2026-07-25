@@ -63,6 +63,7 @@ import {
   clearSpecialLookupFlow,
   createSpecialLookupRequest,
   decideSpecialLookupRequest,
+  deleteUserSpecialLookupRequest,
   getSpecialLookupFlow,
   getSpecialLookupRequest,
   listSpecialLookupRequests,
@@ -197,6 +198,8 @@ const SPECIAL_ADD_CALLBACK = "special_add";
 const SPECIAL_SUBMIT_CALLBACK = "special_submit_yes";
 const SPECIAL_CANCEL_CALLBACK = "special_cancel";
 const SPECIAL_VIEW_PREFIX = "special_view:";
+const SPECIAL_DELETE_PREFIX = "special_delete:";
+const SPECIAL_DELETE_CONFIRM_PREFIX = "special_delete_yes:";
 const SPECIAL_REMINDER_PREFIX = "special_reminder:";
 const SPECIAL_REMINDER_SET_PREFIX = "special_reminder_set:";
 const SUPPORT_HOME_CALLBACK = "support_home";
@@ -514,7 +517,7 @@ function manualOperationLabel(
   }
 
   if (operation === "fetch_special") {
-    return "بروزرسانی استعلام‌های ویژه برق‌من";
+    return "بروزرسانی قبض‌های فعال";
   }
 
   if (operation === "discover_pending") {
@@ -604,7 +607,7 @@ function updateCenterKeyboard(): InlineKeyboardMarkup {
       ],
       [
         {
-          text: "⭐ بروزرسانی استعلام‌های ویژه",
+          text: "🧾 بروزرسانی قبض من",
           callback_data: ADMIN_FETCH_SPECIAL_CALLBACK,
         },
       ],
@@ -729,7 +732,7 @@ async function showManualOperationConfirmation(
   if (operation === "fetch_all") {
     warning = [
       "ابتدا خاموشی شهرهای Maztozi دریافت می‌شود.",
-      "سپس تمام استعلام‌های ویژه فعال برق‌من بروزرسانی می‌شوند.",
+      "سپس تمام قبض‌های فعال بروزرسانی می‌شوند.",
     ].join(" ");
   } else if (
     operation === "fetch_cities" ||
@@ -739,7 +742,7 @@ async function showManualOperationConfirmation(
       "فقط خاموشی شهرهای فعال Maztozi دریافت و با منطق افزایشی همگام می‌شوند. غیبت یک بلوک باعث حذف آن نمی‌شود.";
   } else if (operation === "fetch_special") {
     warning =
-      "فقط درخواست‌های فعال و تأییدشده برق‌من بررسی می‌شوند.";
+      "فقط قبض‌های فعال و تأییدشده بررسی می‌شوند.";
   } else if (operation === "discover_pending") {
     warning =
       "فقط شهرهایی که برای آن‌ها درخواست کشف ثبت شده بررسی می‌شوند.";
@@ -810,6 +813,19 @@ function specialRequestSummary(request: SpecialLookupRequest): string {
   ].join("\n");
 }
 
+function specialOwnerRequestSummary(
+  request: SpecialLookupRequest,
+  billId: string,
+): string {
+  return [
+    `🏷 <b>نام:</b> ${escapeHtml(request.request_label)}`,
+    `🗺 <b>استان:</b> ${escapeHtml(request.province)}`,
+    `🏙 <b>شهرستان:</b> ${escapeHtml(request.county)}`,
+    `🧾 <b>شناسه قبض:</b> <code>${escapeHtml(billId)}</code>`,
+    `📌 <b>وضعیت:</b> ${escapeHtml(specialStatusLabel(request.status))}`,
+  ].join("\n");
+}
+
 function specialReminderLabel(minutes: number): string {
   if (minutes === 30) return "۳۰ دقیقه قبل";
   if (minutes === 60) return "۶۰ دقیقه قبل";
@@ -833,39 +849,57 @@ async function openSpecialLookupHome(
   chatId: string,
   telegramUserId: string,
 ): Promise<void> {
-  const requests = await listUserSpecialLookupRequests(env.DB, telegramUserId, 10);
-  const text = requests.length
+  const requests = await listUserSpecialLookupRequests(
+    env.DB,
+    telegramUserId,
+    20,
+  );
+  const ownedRequests = await Promise.all(
+    requests.map(async (request) => {
+      try {
+        return {
+          request,
+          billId: await revealBillId(
+            env,
+            request.bill_id_ciphertext,
+          ),
+        };
+      } catch {
+        return { request, billId: "نمایش ناموفق" };
+      }
+    }),
+  );
+  const text = ownedRequests.length
     ? [
-        "⭐ <b>استعلام ویژه با شناسه قبض</b>",
+        "🧾 <b>قبض من</b>",
         "",
-        "درخواست‌های شما:",
-        ...requests.map((request, index) =>
-          `${toPersianDigits(index + 1)}. ${escapeHtml(request.request_label)} — ${escapeHtml(specialStatusLabel(request.status))} — ${maskBillId(request.bill_id_last4)}${request.status === "active" ? ` — یادآوری: ${specialReminderLabel(request.reminder_minutes)}` : ""}`,
+        "قبض‌های شما:",
+        ...ownedRequests.map(({ request, billId }, index) =>
+          [
+            `${toPersianDigits(index + 1)}. ${escapeHtml(request.request_label)}`,
+            `شناسه قبض: <code>${escapeHtml(billId)}</code>`,
+            `وضعیت: ${escapeHtml(specialStatusLabel(request.status))}`,
+          ].join("\n"),
         ),
         "",
-        "درخواست فعال از آخرین داده ذخیره‌شده پاسخ می‌دهد و پس از هر Fetch به‌روزرسانی می‌شود.",
-      ].join("\n")
+        "شناسه کامل فقط در گفت‌وگوی خصوصی و برای صاحب قبض نمایش داده می‌شود.",
+      ].join("\n\n")
     : [
-        "⭐ <b>استعلام ویژه با شناسه قبض</b>",
+        "🧾 <b>قبض من</b>",
         "",
-        "شناسه قبض را ثبت می‌کنید. پس از تأیید مدیر، استعلام دستی و یادآوری ۳۰ یا ۶۰ دقیقه‌ای فعال می‌شود.",
+        "هنوز قبضی ثبت نکرده‌اید.",
+        "برای افزودن قبض، استان، شهرستان، نام دلخواه و شناسه قبض را وارد کنید.",
       ].join("\n");
   const rows: InlineKeyboardMarkup["inline_keyboard"] = [];
   for (const request of requests) {
-    if (request.status === "active") {
-      rows.push([
-        {
-          text: `🔎 ${request.request_label.slice(0, 20)}`,
-          callback_data: `${SPECIAL_VIEW_PREFIX}${request.request_id}`,
-        },
-        {
-          text: "⏰ یادآوری",
-          callback_data: `${SPECIAL_REMINDER_PREFIX}${request.request_id}`,
-        },
-      ]);
-    }
+    rows.push([
+      {
+        text: `🧾 ${request.request_label.slice(0, 24)}`,
+        callback_data: `${SPECIAL_VIEW_PREFIX}${request.request_id}`,
+      },
+    ]);
   }
-  rows.push([{ text: "➕ ثبت درخواست جدید", callback_data: SPECIAL_ADD_CALLBACK }]);
+  rows.push([{ text: "➕ افزودن قبض", callback_data: SPECIAL_ADD_CALLBACK }]);
   rows.push([{ text: "🔄 تازه‌سازی", callback_data: SPECIAL_HOME_CALLBACK }]);
   rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
   await sendMessage(env, chatId, text, { inline_keyboard: rows });
@@ -883,22 +917,50 @@ async function openSpecialLookupResult(
     telegramUserId,
   );
   if (!request) {
-    await sendMessage(env, chatId, "درخواست پیدا نشد یا متعلق به این حساب نیست.");
+    await sendMessage(env, chatId, "قبض پیدا نشد یا متعلق به این حساب نیست.");
     return;
   }
-  const keyboard: InlineKeyboardMarkup = {
-    inline_keyboard: [
-      [{ text: "⏰ تنظیم یادآوری", callback_data: `${SPECIAL_REMINDER_PREFIX}${requestId}` }],
-      [{ text: "🔄 تازه‌سازی", callback_data: `${SPECIAL_VIEW_PREFIX}${requestId}` }],
-      [{ text: "⬅️ درخواست‌های ویژه", callback_data: SPECIAL_HOME_CALLBACK }],
-      [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
-    ],
-  };
+  let billId: string;
+  try {
+    billId = await revealBillId(env, request.bill_id_ciphertext);
+  } catch (error) {
+    await sendMessage(
+      env,
+      chatId,
+      `⚠️ نمایش شناسه قبض ناموفق بود: ${escapeHtml(
+        error instanceof Error ? error.message : "خطای نامشخص",
+      )}`,
+    );
+    return;
+  }
+  const keyboardRows: InlineKeyboardMarkup["inline_keyboard"] = [];
+  if (request.status === "active") {
+    keyboardRows.push([
+      {
+        text: "⏰ تنظیم یادآوری",
+        callback_data: `${SPECIAL_REMINDER_PREFIX}${requestId}`,
+      },
+    ]);
+  }
+  keyboardRows.push([
+    {
+      text: "🗑 حذف قبض",
+      callback_data: `${SPECIAL_DELETE_PREFIX}${requestId}`,
+    },
+  ]);
+  keyboardRows.push([
+    { text: "🔄 تازه‌سازی", callback_data: `${SPECIAL_VIEW_PREFIX}${requestId}` },
+  ]);
+  keyboardRows.push([{ text: "⬅️ قبض‌های من", callback_data: SPECIAL_HOME_CALLBACK }]);
+  keyboardRows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+  const keyboard: InlineKeyboardMarkup = { inline_keyboard: keyboardRows };
+  const ownerSummary = specialOwnerRequestSummary(request, billId);
+
   if (request.status !== "active") {
     await sendMessage(
       env,
       chatId,
-      `${specialRequestSummary(request)}\n\nاین درخواست هنوز فعال نیست.`,
+      `${ownerSummary}\n\nاین قبض هنوز فعال نیست.`,
       keyboard,
     );
     return;
@@ -911,10 +973,17 @@ async function openSpecialLookupResult(
       env,
       chatId,
       [
-        `⭐ <b>${escapeHtml(request.request_label)}</b>`,
-        `📌 وضعیت Fetch: ${escapeHtml(request.last_fetch_status === "never" ? "هنوز اجرا نشده" : request.last_fetch_status)}`,
+        ownerSummary,
+        "",
+        `📌 وضعیت Fetch: ${escapeHtml(
+          request.last_fetch_status === "never"
+            ? "هنوز اجرا نشده"
+            : request.last_fetch_status,
+        )}`,
         request.last_fetched_at
-          ? `🕒 آخرین تلاش: ${escapeHtml(formatTehranDateTime(request.last_fetched_at))}`
+          ? `🕒 آخرین تلاش: ${escapeHtml(
+              formatTehranDateTime(request.last_fetched_at),
+            )}`
           : "",
         detail,
       ].filter(Boolean).join("\n"),
@@ -927,10 +996,13 @@ async function openSpecialLookupResult(
       env,
       chatId,
       [
-        `✅ <b>${escapeHtml(request.request_label)}</b>`,
-        "در آخرین استعلام، خاموشی برنامه‌ریزی‌شده‌ای برای این قبض گزارش نشده است.",
+        ownerSummary,
+        "",
+        "✅ در آخرین استعلام، خاموشی برنامه‌ریزی‌شده‌ای برای این قبض گزارش نشده است.",
         request.last_fetched_at
-          ? `🕒 آخرین به‌روزرسانی: ${escapeHtml(formatTehranDateTime(request.last_fetched_at))}`
+          ? `🕒 آخرین به‌روزرسانی: ${escapeHtml(
+              formatTehranDateTime(request.last_fetched_at),
+            )}`
           : "",
       ].filter(Boolean).join("\n"),
       keyboard,
@@ -941,7 +1013,8 @@ async function openSpecialLookupResult(
     env,
     chatId,
     [
-      `⭐ <b>خاموشی ${escapeHtml(request.request_label)}</b>`,
+      ownerSummary,
+      `⚡ <b>خاموشی‌های ${escapeHtml(request.request_label)}</b>`,
       ...request.outages.map(formatSpecialOutageBlock),
     ],
     keyboard,
@@ -1006,7 +1079,7 @@ async function notifyAdminSpecialRequest(
     env,
     adminId,
     [
-      "⭐ <b>درخواست استعلام ویژه جدید</b>",
+      "🧾 <b>درخواست افزودن قبض جدید</b>",
       `👤 <b>کاربر:</b> <code>${request.telegram_user_id}</code>`,
       specialRequestSummary(request),
       "",
@@ -1063,12 +1136,12 @@ async function handleSpecialLookupTextFlow(
     await setSpecialLookupFlow(env.DB, telegramUserId, chatId, "awaiting_label", {
       county: value,
     });
-    await sendMessage(env, chatId, "یک نام دلخواه برای این اشتراک وارد کنید؛ مثلاً «خانه» یا «مغازه».");
+    await sendMessage(env, chatId, "یک نام دلخواه برای این قبض وارد کنید؛ مثلاً «خانه» یا «مغازه».");
     return true;
   }
   if (flow.state === "awaiting_label") {
     if (value.length < 2 || value.length > 30) {
-      await sendMessage(env, chatId, "نام اشتراک باید بین ۲ تا ۳۰ نویسه باشد.");
+      await sendMessage(env, chatId, "نام قبض باید بین ۲ تا ۳۰ نویسه باشد.");
       return true;
     }
     await setSpecialLookupFlow(env.DB, telegramUserId, chatId, "awaiting_bill_id", {
@@ -1077,7 +1150,7 @@ async function handleSpecialLookupTextFlow(
     await sendMessage(
       env,
       chatId,
-      "شناسه قبض را فقط به‌صورت عدد ارسال کنید. مقدار کامل رمزگذاری می‌شود و در فهرست‌ها نمایش داده نخواهد شد.",
+      "شناسه قبض را فقط به‌صورت عدد ارسال کنید. مقدار در دیتابیس رمزگذاری می‌شود، اما برای خودتان در گفت‌وگوی خصوصی کامل نمایش داده خواهد شد.",
     );
     return true;
   }
@@ -1091,17 +1164,21 @@ async function handleSpecialLookupTextFlow(
       });
       const updated = await getSpecialLookupFlow(env.DB, telegramUserId);
       if (!updated) throw new Error("اطلاعات درخواست منقضی شد.");
+      const billId = await revealBillId(
+        env,
+        updated.bill_id_ciphertext,
+      );
       await sendMessage(
         env,
         chatId,
         [
-          "⚠️ <b>تأیید ارسال اطلاعات حساس</b>",
+          "⚠️ <b>تأیید افزودن قبض</b>",
           `🏷 <b>نام:</b> ${escapeHtml(updated.request_label)}`,
           `🗺 <b>استان:</b> ${escapeHtml(updated.province)}`,
           `🏙 <b>شهرستان:</b> ${escapeHtml(updated.county)}`,
-          `🧾 <b>شناسه قبض:</b> <code>${maskBillId(updated.bill_id_last4)}</code>`,
+          `🧾 <b>شناسه قبض:</b> <code>${escapeHtml(billId)}</code>`,
           "",
-          "این اطلاعات برای بررسی امکان اتصال به سامانه رسمی برق در اختیار مدیر ربات قرار می‌گیرد.",
+          "شناسه در دیتابیس رمزگذاری می‌شود. مدیر برای فعال‌سازی قبض، اطلاعات این درخواست را بررسی می‌کند.",
         ].join("\n"),
         {
           inline_keyboard: [
@@ -1152,8 +1229,8 @@ async function openAdminSpecialRequests(
     env,
     chatId,
     requests.length
-      ? `⭐ <b>درخواست‌های ویژه</b>\n\n${toPersianDigits(requests.length)} درخواست در انتظار بررسی است.`
-      : "⭐ <b>درخواست‌های ویژه</b>\n\nدرخواست در انتظاری وجود ندارد.",
+      ? `🧾 <b>درخواست‌های قبض من</b>\n\n${toPersianDigits(requests.length)} درخواست در انتظار بررسی است.`
+      : "🧾 <b>درخواست‌های قبض من</b>\n\nدرخواست در انتظاری وجود ندارد.",
     { inline_keyboard: rows },
   );
 }
@@ -1172,11 +1249,11 @@ async function showAdminSpecialRequest(
     env,
     chatId,
     [
-      "⭐ <b>بررسی درخواست ویژه</b>",
+      "🧾 <b>بررسی درخواست قبض</b>",
       `👤 <b>کاربر:</b> <code>${request.telegram_user_id}</code>`,
       specialRequestSummary(request),
       "",
-      "با تأیید، درخواست فعال می‌شود و در اجرای بعدی استعلام ویژه برق‌من بررسی خواهد شد.",
+      "با تأیید، درخواست فعال می‌شود و در اجرای بعدی سرویس قبض من بررسی خواهد شد.",
     ].join("\n"),
     {
       inline_keyboard: [
@@ -1919,10 +1996,10 @@ export async function notifySpecialOutageChanges(
   const errors: string[] = [];
   for (const change of changes) {
     const heading = change.eventType === "initial"
-      ? "⭐ <b>برنامه خاموشی ویژه ثبت شد</b>"
+      ? "🧾 <b>برنامه خاموشی قبض ثبت شد</b>"
       : change.eventType === "cleared"
-        ? "✅ <b>برنامه خاموشی ویژه حذف شد</b>"
-        : "🔄 <b>برنامه خاموشی ویژه تغییر کرد</b>";
+        ? "✅ <b>برنامه خاموشی قبض حذف شد</b>"
+        : "🔄 <b>برنامه خاموشی قبض تغییر کرد</b>";
     const blocks = change.current.length > 0
       ? change.current.map(formatSpecialOutageBlock)
       : ["در آخرین استعلام، خاموشی برنامه‌ریزی‌شده‌ای گزارش نشد."];
@@ -1975,7 +2052,7 @@ export async function runScheduledSpecialReminders(
     if (!first) continue;
     try {
       await sendBlocks(env, first.request.chat_id, [
-        "⏰ <b>یادآوری خاموشی ویژه</b>",
+        "⏰ <b>یادآوری خاموشی قبض</b>",
         ...items.map((item) => [
           `🏷 <b>${escapeHtml(item.request.request_label)}</b>`,
           formatSpecialOutageBlock(item.outage),
@@ -2886,7 +2963,7 @@ async function openAdminSystemStatus(
       [{ text: "🔄 تازه‌سازی وضعیت", callback_data: ADMIN_STATUS_CALLBACK }],
       [{ text: "👥 مدیریت کاربران", callback_data: ADMIN_REFRESH_CALLBACK }],
       [{ text: "🏙 مدیریت شهرها", callback_data: ADMIN_CITIES_CALLBACK }],
-      [{ text: "⭐ درخواست‌های ویژه", callback_data: ADMIN_SPECIAL_CALLBACK }],
+      [{ text: "🧾 درخواست‌های قبض من", callback_data: ADMIN_SPECIAL_CALLBACK }],
       [{ text: "⬅️ پنل مدیریت", callback_data: ADMIN_HOME_CALLBACK }],
       [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
     ],
@@ -2906,7 +2983,7 @@ async function openAdminSystemStatus(
       `🔔 <b>اعلان روزانه در ۲۴ ساعت:</b> ${toPersianDigits(stats.daily_notifications_24h)}`,
       `🔄 <b>اعلان تغییر در ۲۴ ساعت:</b> ${toPersianDigits(stats.change_notifications_24h)}`,
       `⏰ <b>یادآوری در ۲۴ ساعت:</b> ${toPersianDigits(stats.reminders_24h)}`,
-      `⭐ <b>درخواست ویژه در انتظار:</b> ${toPersianDigits(stats.pending_special_requests)}`,
+      `🧾 <b>درخواست قبض در انتظار:</b> ${toPersianDigits(stats.pending_special_requests)}`,
       `💛 <b>مجموع حمایت Stars:</b> ${toPersianDigits(stats.support_stars_total)}`,
       `₮ <b>تتر در انتظار تأیید:</b> ${toPersianDigits(stats.pending_tether_submissions)}`,
       `🧰 <b>عملیات دستی در ۲۴ ساعت:</b> ${toPersianDigits(stats.manual_operations_24h)}`,
@@ -3427,7 +3504,7 @@ async function handleCallbackQuery(
       return;
     }
     if (data === ADMIN_SPECIAL_CALLBACK) {
-      await answerCallbackQuery(env, callbackQuery.id, "درخواست‌های ویژه");
+      await answerCallbackQuery(env, callbackQuery.id, "درخواست‌های قبض من");
       await openAdminSpecialRequests(env, chatId, telegramUserId);
       return;
     }
@@ -3621,7 +3698,7 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
         env,
         request.chat_id,
         approved
-          ? `✅ استعلام ویژه «${escapeHtml(request.request_label)}» فعال شد. از بخش استعلام ویژه می‌توانید آخرین نتیجه را ببینید و یادآوری ۳۰ یا ۶۰ دقیقه‌ای را تنظیم کنید.`
+          ? `✅ قبض «${escapeHtml(request.request_label)}» فعال شد. از بخش قبض من می‌توانید آخرین نتیجه را ببینید و یادآوری ۳۰ یا ۶۰ دقیقه‌ای را تنظیم کنید.`
           : `❌ در حال حاضر امکان پشتیبانی خودکار از درخواست «${escapeHtml(request.request_label)}» فراهم نشد.`,
         mainMenuFor(env, request.telegram_user_id),
       );
@@ -3990,12 +4067,80 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
     data === SPECIAL_SUBMIT_CALLBACK ||
     data === SPECIAL_CANCEL_CALLBACK ||
     data.startsWith(SPECIAL_VIEW_PREFIX) ||
+    data.startsWith(SPECIAL_DELETE_PREFIX) ||
+    data.startsWith(SPECIAL_DELETE_CONFIRM_PREFIX) ||
     data.startsWith(SPECIAL_REMINDER_PREFIX) ||
     data.startsWith(SPECIAL_REMINDER_SET_PREFIX);
   if (specialAction) {
     const authorized = await ensureAuthorizedUser(env, chatId, telegramUserId);
     if (!authorized) {
       await answerCallbackQuery(env, callbackQuery.id);
+      return;
+    }
+    if (data.startsWith(SPECIAL_DELETE_CONFIRM_PREFIX)) {
+      const requestId = data.slice(SPECIAL_DELETE_CONFIRM_PREFIX.length);
+      if (!/^[a-f0-9]{32}$/i.test(requestId)) {
+        await answerCallbackQuery(env, callbackQuery.id, "شناسه قبض نامعتبر است.", true);
+        return;
+      }
+      const deleted = await deleteUserSpecialLookupRequest(
+        env.DB,
+        requestId,
+        telegramUserId,
+      );
+      await answerCallbackQuery(
+        env,
+        callbackQuery.id,
+        deleted ? "قبض حذف شد." : "قبض پیدا نشد.",
+        !deleted,
+      );
+      await openSpecialLookupHome(env, chatId, telegramUserId);
+      return;
+    }
+    if (data.startsWith(SPECIAL_DELETE_PREFIX)) {
+      const requestId = data.slice(SPECIAL_DELETE_PREFIX.length);
+      if (!/^[a-f0-9]{32}$/i.test(requestId)) {
+        await answerCallbackQuery(env, callbackQuery.id, "شناسه قبض نامعتبر است.", true);
+        return;
+      }
+      const request = await getSpecialLookupRequest(env.DB, requestId);
+      if (!request || request.telegram_user_id !== telegramUserId) {
+        await answerCallbackQuery(env, callbackQuery.id, "این قبض متعلق به حساب شما نیست.", true);
+        return;
+      }
+      let billId = "";
+      try {
+        billId = await revealBillId(env, request.bill_id_ciphertext);
+      } catch {
+        billId = maskBillId(request.bill_id_last4);
+      }
+      await answerCallbackQuery(env, callbackQuery.id);
+      await sendMessage(
+        env,
+        chatId,
+        [
+          "⚠️ <b>تأیید حذف قبض</b>",
+          `🏷 ${escapeHtml(request.request_label)}`,
+          `🧾 <code>${escapeHtml(billId)}</code>`,
+          "",
+          "با حذف قبض، استعلام دوره‌ای، نتایج ذخیره‌شده و یادآوری‌های آن متوقف و حذف می‌شوند.",
+        ].join("\n"),
+        {
+          inline_keyboard: [
+            [
+              {
+                text: "✅ بله، حذف شود",
+                callback_data: `${SPECIAL_DELETE_CONFIRM_PREFIX}${requestId}`,
+              },
+              {
+                text: "❌ انصراف",
+                callback_data: `${SPECIAL_VIEW_PREFIX}${requestId}`,
+              },
+            ],
+            [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+          ],
+        },
+      );
       return;
     }
     if (data.startsWith(SPECIAL_REMINDER_SET_PREFIX)) {
@@ -4034,18 +4179,18 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
       return;
     }
     if (data === SPECIAL_HOME_CALLBACK) {
-      await answerCallbackQuery(env, callbackQuery.id, "درخواست‌های ویژه");
+      await answerCallbackQuery(env, callbackQuery.id, "درخواست‌های قبض من");
       await openSpecialLookupHome(env, chatId, telegramUserId);
       return;
     }
     if (data === SPECIAL_ADD_CALLBACK) {
-      await answerCallbackQuery(env, callbackQuery.id, "ثبت درخواست جدید");
+      await answerCallbackQuery(env, callbackQuery.id, "افزودن قبض");
       await beginSpecialLookupRequest(env, chatId, telegramUserId);
       return;
     }
     if (data === SPECIAL_CANCEL_CALLBACK) {
       await clearSpecialLookupFlow(env.DB, telegramUserId);
-      await answerCallbackQuery(env, callbackQuery.id, "درخواست لغو شد.");
+      await answerCallbackQuery(env, callbackQuery.id, "افزودن قبض لغو شد.");
       await openSpecialLookupHome(env, chatId, telegramUserId);
       return;
     }
@@ -4057,11 +4202,11 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
     try {
       const request = await createSpecialLookupRequest(env.DB, flow);
       await clearSpecialLookupFlow(env.DB, telegramUserId);
-      await answerCallbackQuery(env, callbackQuery.id, "درخواست ارسال شد.");
+      await answerCallbackQuery(env, callbackQuery.id, "درخواست قبض ارسال شد.");
       await sendMessage(
         env,
         chatId,
-        "✅ درخواست ویژه ثبت شد. پس از بررسی سامانه رسمی استان، نتیجه توسط مدیر اعلام می‌شود.",
+        "✅ درخواست افزودن قبض ثبت شد. پس از بررسی سامانه رسمی استان، نتیجه توسط مدیر اعلام می‌شود.",
         mainMenuFor(env, telegramUserId),
       );
       await notifyAdminSpecialRequest(env, request);
@@ -4337,7 +4482,7 @@ async function handleTextMessage(
     return;
   }
 
-  if (text === ADMIN_SPECIAL_REQUESTS_BUTTON) {
+  if (text === ADMIN_SPECIAL_REQUESTS_BUTTON || text === "⭐ درخواست‌های ویژه") {
     if (!telegramUserId) return;
     await openAdminSpecialRequests(env, chatId, telegramUserId);
     return;
@@ -4348,13 +4493,13 @@ async function handleTextMessage(
     return;
   }
 
-  if (text === SPECIAL_LOOKUP_BUTTON) {
+  if (text === SPECIAL_LOOKUP_BUTTON || text === "⭐ استعلام ویژه") {
     if (!telegramUser || !telegramUserId) {
       await sendMessage(env, chatId, "شناسه کاربر در دسترس نیست.");
       return;
     }
     if (!isPrivateConversation(message, telegramUser)) {
-      await sendMessage(env, chatId, "استعلام ویژه فقط در گفت‌وگوی خصوصی فعال است.");
+      await sendMessage(env, chatId, "قبض من فقط در گفت‌وگوی خصوصی فعال است.");
       return;
     }
     const authorized = await ensureAuthorizedUser(env, chatId, telegramUserId);
