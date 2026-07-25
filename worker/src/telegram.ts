@@ -61,17 +61,26 @@ import {
 } from "./manual-operations";
 import {
   clearSpecialLookupFlow,
+  countUserSpecialLookupRequests,
+  createSpecialBillIdChangeRequest,
   createSpecialLookupRequest,
+  decideSpecialBillIdChangeRequest,
   decideSpecialLookupRequest,
   deleteUserSpecialLookupRequest,
+  getOwnedSpecialLookupRequest,
+  getPendingSpecialBillIdChangeForRequest,
+  getSpecialBillIdChangeRequest,
   getSpecialLookupFlow,
   getSpecialLookupRequest,
+  listPendingSpecialBillIdChangeRequests,
   listSpecialLookupRequests,
   listUserSpecialLookupRequests,
   maskBillId,
   protectBillId,
   revealBillId,
   setSpecialLookupFlow,
+  updateUserSpecialLookupMetadata,
+  type SpecialBillIdChangeRequest,
   type SpecialLookupRequest,
 } from "./special-requests";
 import {
@@ -198,10 +207,23 @@ const SPECIAL_ADD_CALLBACK = "special_add";
 const SPECIAL_SUBMIT_CALLBACK = "special_submit_yes";
 const SPECIAL_CANCEL_CALLBACK = "special_cancel";
 const SPECIAL_VIEW_PREFIX = "special_view:";
+const SPECIAL_EDIT_PREFIX = "special_edit:";
+const SPECIAL_EDIT_LABEL_PREFIX = "special_edit_label:";
+const SPECIAL_EDIT_PROVINCE_PREFIX = "special_edit_province:";
+const SPECIAL_EDIT_COUNTY_PREFIX = "special_edit_county:";
+const SPECIAL_EDIT_BILL_ID_PREFIX = "special_edit_bill:";
+const SPECIAL_BILL_CHANGE_SUBMIT_CALLBACK = "special_bill_change_submit";
 const SPECIAL_DELETE_PREFIX = "special_delete:";
 const SPECIAL_DELETE_CONFIRM_PREFIX = "special_delete_yes:";
 const SPECIAL_REMINDER_PREFIX = "special_reminder:";
 const SPECIAL_REMINDER_SET_PREFIX = "special_reminder_set:";
+const ADMIN_BILL_CHANGE_SHOW_PREFIX = "ascs:";
+const ADMIN_BILL_CHANGE_APPROVE_PREFIX = "asca:";
+const ADMIN_BILL_CHANGE_REJECT_PREFIX = "ascr:";
+const ADMIN_BILL_CHANGE_APPROVE_CONFIRM_PREFIX = "ascay:";
+const ADMIN_BILL_CHANGE_REJECT_CONFIRM_PREFIX = "ascry:";
+const ADMIN_BILL_CHANGE_REVEAL_PREFIX = "ascrev:";
+const ADMIN_BILL_CHANGE_REVEAL_CONFIRM_PREFIX = "ascrevy:";
 const SUPPORT_HOME_CALLBACK = "support_home";
 const SUPPORT_STARS_PREFIX = "support_stars:";
 const SUPPORT_TETHER_CALLBACK = "support_tether";
@@ -826,6 +848,49 @@ function specialOwnerRequestSummary(
   ].join("\n");
 }
 
+
+function telegramUserAdminSummary(
+  user: TelegramUserRecord | null,
+  telegramUserId: string,
+  chatId: string,
+  billCount: number,
+): string {
+  const fullName = [
+    user?.first_name?.trim() ?? "",
+    user?.last_name?.trim() ?? "",
+  ].filter(Boolean).join(" ");
+  const username = user?.username?.trim()
+    ? `@${user.username.trim().replace(/^@+/, "")}`
+    : "ثبت نشده";
+  return [
+    `👤 <b>نام کاربر:</b> ${escapeHtml(fullName || "ثبت نشده")}`,
+    `🔗 <b>یوزرنیم:</b> ${escapeHtml(username)}`,
+    `🆔 <b>شناسه تلگرام:</b> <code>${escapeHtml(telegramUserId)}</code>`,
+    `💬 <b>Chat ID:</b> <code>${escapeHtml(chatId)}</code>`,
+    `🧾 <b>تعداد قبض‌های ثبت‌شده:</b> ${toPersianDigits(billCount)}`,
+  ].join("\n");
+}
+
+function specialBillChangeSummary(
+  change: SpecialBillIdChangeRequest,
+  request: SpecialLookupRequest,
+): string {
+  return [
+    `🏷 <b>نام قبض:</b> ${escapeHtml(request.request_label)}`,
+    `🗺 <b>استان:</b> ${escapeHtml(request.province)}`,
+    `🏙 <b>شهرستان:</b> ${escapeHtml(request.county)}`,
+    `🧾 <b>شناسه فعلی:</b> <code>${escapeHtml(maskBillId(change.old_bill_id_last4))}</code>`,
+    `🆕 <b>شناسه پیشنهادی:</b> <code>${escapeHtml(maskBillId(change.new_bill_id_last4))}</code>`,
+    `📌 <b>وضعیت درخواست:</b> ${escapeHtml(
+      change.status === "pending"
+        ? "در انتظار بررسی مدیر"
+        : change.status === "approved"
+          ? "تأییدشده"
+          : "ردشده",
+    )}`,
+  ].join("\n");
+}
+
 function specialReminderLabel(minutes: number): string {
   if (minutes === 30) return "۳۰ دقیقه قبل";
   if (minutes === 60) return "۶۰ دقیقه قبل";
@@ -933,6 +998,13 @@ async function openSpecialLookupResult(
     );
     return;
   }
+
+  const pendingChange = await getPendingSpecialBillIdChangeForRequest(
+    env.DB,
+    requestId,
+    telegramUserId,
+  );
+
   const keyboardRows: InlineKeyboardMarkup["inline_keyboard"] = [];
   if (request.status === "active") {
     keyboardRows.push([
@@ -942,6 +1014,12 @@ async function openSpecialLookupResult(
       },
     ]);
   }
+  keyboardRows.push([
+    {
+      text: "✏️ ویرایش قبض",
+      callback_data: `${SPECIAL_EDIT_PREFIX}${requestId}`,
+    },
+  ]);
   keyboardRows.push([
     {
       text: "🗑 حذف قبض",
@@ -954,20 +1032,34 @@ async function openSpecialLookupResult(
   keyboardRows.push([{ text: "⬅️ قبض‌های من", callback_data: SPECIAL_HOME_CALLBACK }]);
   keyboardRows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
   const keyboard: InlineKeyboardMarkup = { inline_keyboard: keyboardRows };
-  const ownerSummary = specialOwnerRequestSummary(request, billId);
+  const pendingChangeText = pendingChange
+    ? [
+        "",
+        "⏳ <b>درخواست تغییر شناسه در انتظار بررسی است.</b>",
+        `شناسه پیشنهادی: <code>${escapeHtml(
+          maskBillId(pendingChange.new_bill_id_last4),
+        )}</code>`,
+        "تا زمان تصمیم مدیر، شناسه فعلی همچنان فعال می‌ماند.",
+      ].join("\n")
+    : "";
+  const ownerSummary =
+    specialOwnerRequestSummary(request, billId) + pendingChangeText;
 
   if (request.status !== "active") {
     await sendMessage(
       env,
       chatId,
-      `${ownerSummary}\n\nاین قبض هنوز فعال نیست.`,
+      `${ownerSummary}
+
+این قبض هنوز فعال نیست.`,
       keyboard,
     );
     return;
   }
   if (request.last_fetch_status !== "ok") {
     const detail = request.last_error
-      ? `\n📝 ${escapeHtml(request.last_error)}`
+      ? `
+📝 ${escapeHtml(request.last_error)}`
       : "";
     await sendMessage(
       env,
@@ -1018,6 +1110,219 @@ async function openSpecialLookupResult(
       ...request.outages.map(formatSpecialOutageBlock),
     ],
     keyboard,
+  );
+}
+
+
+async function openSpecialEditMenu(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+  requestId: string,
+): Promise<void> {
+  const request = await getOwnedSpecialLookupRequest(
+    env.DB,
+    requestId,
+    telegramUserId,
+  );
+  if (!request) {
+    await sendMessage(env, chatId, "قبض پیدا نشد یا متعلق به این حساب نیست.");
+    return;
+  }
+  const pendingChange = await getPendingSpecialBillIdChangeForRequest(
+    env.DB,
+    requestId,
+    telegramUserId,
+  );
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = [
+    [
+      {
+        text: "🏷 ویرایش نام",
+        callback_data: `${SPECIAL_EDIT_LABEL_PREFIX}${requestId}`,
+      },
+    ],
+    [
+      {
+        text: "🗺 ویرایش استان",
+        callback_data: `${SPECIAL_EDIT_PROVINCE_PREFIX}${requestId}`,
+      },
+      {
+        text: "🏙 ویرایش شهرستان",
+        callback_data: `${SPECIAL_EDIT_COUNTY_PREFIX}${requestId}`,
+      },
+    ],
+  ];
+  if (!pendingChange) {
+    rows.push([
+      {
+        text: "🧾 درخواست تغییر شناسه قبض",
+        callback_data: `${SPECIAL_EDIT_BILL_ID_PREFIX}${requestId}`,
+      },
+    ]);
+  }
+  rows.push([
+    { text: "⬅️ بازگشت", callback_data: `${SPECIAL_VIEW_PREFIX}${requestId}` },
+  ]);
+  rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "✏️ <b>ویرایش قبض</b>",
+      specialRequestSummary(request),
+      "",
+      "نام، استان و شهرستان مستقیم ذخیره می‌شوند.",
+      pendingChange
+        ? `⏳ تغییر شناسه به ${escapeHtml(
+            maskBillId(pendingChange.new_bill_id_last4),
+          )} در انتظار بررسی مدیر است.`
+        : "تغییر شناسه قبض فقط پس از تأیید مدیر اعمال می‌شود.",
+    ].join("\n"),
+    { inline_keyboard: rows },
+  );
+}
+
+async function beginSpecialMetadataEdit(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+  requestId: string,
+  field: "request_label" | "province" | "county",
+): Promise<void> {
+  const request = await getOwnedSpecialLookupRequest(
+    env.DB,
+    requestId,
+    telegramUserId,
+  );
+  if (!request) {
+    await sendMessage(env, chatId, "قبض پیدا نشد یا متعلق به این حساب نیست.");
+    return;
+  }
+  const state =
+    field === "request_label"
+      ? "edit_request_label"
+      : field === "province"
+        ? "edit_province"
+        : "edit_county";
+  const prompt =
+    field === "request_label"
+      ? `نام جدید قبض را وارد کنید.\nنام فعلی: «${escapeHtml(request.request_label)}»`
+      : field === "province"
+        ? `نام استان جدید را وارد کنید.\nاستان فعلی: «${escapeHtml(request.province)}»`
+        : `نام شهرستان جدید را وارد کنید.\nشهرستان فعلی: «${escapeHtml(request.county)}»`;
+  await clearSpecialLookupFlow(env.DB, telegramUserId);
+  await setSpecialLookupFlow(env.DB, telegramUserId, chatId, state, {
+    target_request_id: requestId,
+  });
+  await sendMessage(
+    env,
+    chatId,
+    prompt,
+    {
+      keyboard: [[{ text: CANCEL_BUTTON }, { text: MAIN_MENU_BUTTON }]],
+      resize_keyboard: true,
+      is_persistent: true,
+    },
+  );
+}
+
+async function beginSpecialBillIdEdit(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+  requestId: string,
+): Promise<void> {
+  const request = await getOwnedSpecialLookupRequest(
+    env.DB,
+    requestId,
+    telegramUserId,
+  );
+  if (!request) {
+    await sendMessage(env, chatId, "قبض پیدا نشد یا متعلق به این حساب نیست.");
+    return;
+  }
+  const pending = await getPendingSpecialBillIdChangeForRequest(
+    env.DB,
+    requestId,
+    telegramUserId,
+  );
+  if (pending) {
+    await sendMessage(
+      env,
+      chatId,
+      "برای این قبض از قبل یک درخواست تغییر شناسه در انتظار بررسی مدیر است.",
+      {
+        inline_keyboard: [
+          [{ text: "⬅️ بازگشت", callback_data: `${SPECIAL_EDIT_PREFIX}${requestId}` }],
+          [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+        ],
+      },
+    );
+    return;
+  }
+  const currentBillId = await revealBillId(env, request.bill_id_ciphertext);
+  await clearSpecialLookupFlow(env.DB, telegramUserId);
+  await setSpecialLookupFlow(env.DB, telegramUserId, chatId, "edit_bill_id", {
+    target_request_id: requestId,
+  });
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "🧾 <b>تغییر شناسه قبض</b>",
+      `شناسه فعلی: <code>${escapeHtml(currentBillId)}</code>`,
+      "",
+      "شناسه جدید را فقط به‌صورت عدد ارسال کنید.",
+      "شناسه فعلی تا زمان تأیید مدیر فعال باقی می‌ماند.",
+    ].join("\n"),
+    {
+      keyboard: [[{ text: CANCEL_BUTTON }, { text: MAIN_MENU_BUTTON }]],
+      resize_keyboard: true,
+      is_persistent: true,
+    },
+  );
+}
+
+async function notifyAdminSpecialBillChange(
+  env: Env,
+  change: SpecialBillIdChangeRequest,
+): Promise<void> {
+  const adminId = env.ADMIN_TELEGRAM_USER_ID?.trim();
+  if (!adminId) return;
+  const [request, user, billCount] = await Promise.all([
+    getSpecialLookupRequest(env.DB, change.request_id),
+    getTelegramUser(env.DB, change.telegram_user_id),
+    countUserSpecialLookupRequests(env.DB, change.telegram_user_id),
+  ]);
+  if (!request) return;
+  await sendMessage(
+    env,
+    adminId,
+    [
+      "🧾 <b>درخواست تغییر شناسه قبض</b>",
+      telegramUserAdminSummary(
+        user,
+        change.telegram_user_id,
+        change.chat_id,
+        billCount,
+      ),
+      "",
+      specialBillChangeSummary(change, request),
+      "",
+      "شناسه فعلی تا زمان تأیید شما بدون تغییر فعال می‌ماند.",
+    ].join("\n"),
+    {
+      inline_keyboard: [
+        [
+          {
+            text: "🔎 بررسی تغییر شناسه",
+            callback_data: `${ADMIN_BILL_CHANGE_SHOW_PREFIX}${change.change_id}`,
+          },
+        ],
+        [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+      ],
+    },
   );
 }
 
@@ -1075,12 +1380,22 @@ async function notifyAdminSpecialRequest(
 ): Promise<void> {
   const adminId = env.ADMIN_TELEGRAM_USER_ID?.trim();
   if (!adminId) return;
+  const [user, billCount] = await Promise.all([
+    getTelegramUser(env.DB, request.telegram_user_id),
+    countUserSpecialLookupRequests(env.DB, request.telegram_user_id),
+  ]);
   await sendMessage(
     env,
     adminId,
     [
       "🧾 <b>درخواست افزودن قبض جدید</b>",
-      `👤 <b>کاربر:</b> <code>${request.telegram_user_id}</code>`,
+      telegramUserAdminSummary(
+        user,
+        request.telegram_user_id,
+        request.chat_id,
+        billCount,
+      ),
+      "",
       specialRequestSummary(request),
       "",
       "برای بررسی سایت استان، می‌توانید پس از تأیید حساس شناسه کامل را نمایش دهید.",
@@ -1108,15 +1423,165 @@ async function handleSpecialLookupTextFlow(
   const flow = await getSpecialLookupFlow(env.DB, telegramUserId);
   if (!flow) return false;
   if (text === CANCEL_BUTTON || text === MAIN_MENU_BUTTON) {
+    const targetRequestId = flow.target_request_id;
     await clearSpecialLookupFlow(env.DB, telegramUserId);
     if (text === MAIN_MENU_BUTTON) {
-      await sendMessage(env, chatId, "یک گزینه را انتخاب کنید:", mainMenuFor(env, telegramUserId));
+      await sendMessage(
+        env,
+        chatId,
+        "یک گزینه را انتخاب کنید:",
+        mainMenuFor(env, telegramUserId),
+      );
+    } else if (targetRequestId) {
+      await openSpecialEditMenu(env, chatId, telegramUserId, targetRequestId);
     } else {
       await openSpecialLookupHome(env, chatId, telegramUserId);
     }
     return true;
   }
+
   const value = normalizePersianText(text);
+
+  if (
+    flow.state === "edit_request_label" ||
+    flow.state === "edit_province" ||
+    flow.state === "edit_county"
+  ) {
+    const requestId = flow.target_request_id;
+    if (!requestId) {
+      await clearSpecialLookupFlow(env.DB, telegramUserId);
+      await sendMessage(env, chatId, "اطلاعات ویرایش منقضی شده است.");
+      return true;
+    }
+    const field =
+      flow.state === "edit_request_label"
+        ? "request_label"
+        : flow.state === "edit_province"
+          ? "province"
+          : "county";
+    try {
+      const request = await updateUserSpecialLookupMetadata(
+        env.DB,
+        requestId,
+        telegramUserId,
+        field,
+        value,
+      );
+      if (!request) {
+        throw new Error("قبض پیدا نشد یا متعلق به این حساب نیست.");
+      }
+      await clearSpecialLookupFlow(env.DB, telegramUserId);
+      await sendMessage(
+        env,
+        chatId,
+        field === "request_label"
+          ? "✅ نام قبض ویرایش شد."
+          : field === "province"
+            ? "✅ استان قبض ویرایش شد."
+            : "✅ شهرستان قبض ویرایش شد.",
+      );
+      await openSpecialLookupResult(env, chatId, telegramUserId, requestId);
+    } catch (error) {
+      await sendMessage(
+        env,
+        chatId,
+        `⚠️ ${escapeHtml(
+          error instanceof Error ? error.message : "ویرایش انجام نشد.",
+        )}`,
+      );
+    }
+    return true;
+  }
+
+  if (flow.state === "edit_bill_id") {
+    const requestId = flow.target_request_id;
+    if (!requestId) {
+      await clearSpecialLookupFlow(env.DB, telegramUserId);
+      await sendMessage(env, chatId, "اطلاعات ویرایش منقضی شده است.");
+      return true;
+    }
+    try {
+      const request = await getOwnedSpecialLookupRequest(
+        env.DB,
+        requestId,
+        telegramUserId,
+      );
+      if (!request) {
+        throw new Error("قبض پیدا نشد یا متعلق به این حساب نیست.");
+      }
+      const protectedValue = await protectBillId(env, text);
+      if (protectedValue.hash === request.bill_id_hash) {
+        throw new Error("شناسه قبض جدید با شناسه فعلی یکسان است.");
+      }
+      await setSpecialLookupFlow(
+        env.DB,
+        telegramUserId,
+        chatId,
+        "confirm_bill_id_change",
+        {
+          target_request_id: requestId,
+          bill_id_ciphertext: protectedValue.ciphertext,
+          bill_id_hash: protectedValue.hash,
+          bill_id_last4: protectedValue.last4,
+        },
+      );
+      const currentBillId = await revealBillId(
+        env,
+        request.bill_id_ciphertext,
+      );
+      const newBillId = await revealBillId(
+        env,
+        protectedValue.ciphertext,
+      );
+      await sendMessage(
+        env,
+        chatId,
+        [
+          "⚠️ <b>تأیید درخواست تغییر شناسه قبض</b>",
+          `🏷 <b>نام قبض:</b> ${escapeHtml(request.request_label)}`,
+          `🧾 <b>شناسه فعلی:</b> <code>${escapeHtml(currentBillId)}</code>`,
+          `🆕 <b>شناسه جدید:</b> <code>${escapeHtml(newBillId)}</code>`,
+          "",
+          "پس از ارسال، مدیر درخواست را بررسی می‌کند.",
+          "تا زمان تأیید، شناسه فعلی بدون تغییر فعال باقی می‌ماند.",
+        ].join("\n"),
+        {
+          inline_keyboard: [
+            [
+              {
+                text: "✅ ارسال برای مدیر",
+                callback_data: SPECIAL_BILL_CHANGE_SUBMIT_CALLBACK,
+              },
+              {
+                text: "❌ انصراف",
+                callback_data: SPECIAL_CANCEL_CALLBACK,
+              },
+            ],
+            [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+          ],
+        },
+      );
+    } catch (error) {
+      await sendMessage(
+        env,
+        chatId,
+        `⚠️ ${escapeHtml(
+          error instanceof Error ? error.message : "شناسه قبض نامعتبر است.",
+        )}`,
+      );
+    }
+    return true;
+  }
+
+  if (flow.state === "confirm_bill_id_change") {
+    await sendMessage(
+      env,
+      chatId,
+      "برای ارسال درخواست تغییر یا لغو، یکی از دکمه‌های پیام تأیید را بزنید.",
+    );
+    return true;
+  }
+
   if (flow.state === "awaiting_province") {
     if (value.length < 2 || value.length > 50) {
       await sendMessage(env, chatId, "نام استان باید بین ۲ تا ۵۰ نویسه باشد.");
@@ -1215,21 +1680,42 @@ async function openAdminSpecialRequests(
     await sendMessage(env, chatId, "دسترسی مدیریت برای این حساب فعال نیست.");
     return;
   }
-  const requests = await listSpecialLookupRequests(env.DB, "pending", 50);
-  const rows: InlineKeyboardMarkup["inline_keyboard"] = requests.map((request) => [
-    {
-      text: `${request.province} / ${request.county} / ${request.request_label}`.slice(0, 55),
-      callback_data: `${ADMIN_SPECIAL_SHOW_PREFIX}${request.request_id}`,
-    },
+  const [requests, changes] = await Promise.all([
+    listSpecialLookupRequests(env.DB, "pending", 50),
+    listPendingSpecialBillIdChangeRequests(env.DB, 50),
   ]);
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = [];
+  for (const request of requests) {
+    rows.push([
+      {
+        text: `➕ ${request.province} / ${request.county} / ${request.request_label}`.slice(0, 55),
+        callback_data: `${ADMIN_SPECIAL_SHOW_PREFIX}${request.request_id}`,
+      },
+    ]);
+  }
+  for (const change of changes) {
+    const request = await getSpecialLookupRequest(env.DB, change.request_id);
+    rows.push([
+      {
+        text: `✏️ تغییر شناسه / ${request?.request_label ?? change.request_id}`.slice(0, 55),
+        callback_data: `${ADMIN_BILL_CHANGE_SHOW_PREFIX}${change.change_id}`,
+      },
+    ]);
+  }
   rows.push([{ text: "🔄 تازه‌سازی", callback_data: ADMIN_SPECIAL_CALLBACK }]);
   rows.push([{ text: "⬅️ پنل مدیریت", callback_data: ADMIN_HOME_CALLBACK }]);
   rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+  const total = requests.length + changes.length;
   await sendMessage(
     env,
     chatId,
-    requests.length
-      ? `🧾 <b>درخواست‌های قبض من</b>\n\n${toPersianDigits(requests.length)} درخواست در انتظار بررسی است.`
+    total
+      ? [
+          "🧾 <b>درخواست‌های قبض من</b>",
+          "",
+          `افزودن قبض: ${toPersianDigits(requests.length)}`,
+          `تغییر شناسه: ${toPersianDigits(changes.length)}`,
+        ].join("\n")
       : "🧾 <b>درخواست‌های قبض من</b>\n\nدرخواست در انتظاری وجود ندارد.",
     { inline_keyboard: rows },
   );
@@ -1245,12 +1731,22 @@ async function showAdminSpecialRequest(
     await sendMessage(env, chatId, "درخواست پیدا نشد.", adminMenuKeyboard());
     return;
   }
+  const [user, billCount] = await Promise.all([
+    getTelegramUser(env.DB, request.telegram_user_id),
+    countUserSpecialLookupRequests(env.DB, request.telegram_user_id),
+  ]);
   await sendMessage(
     env,
     chatId,
     [
       "🧾 <b>بررسی درخواست قبض</b>",
-      `👤 <b>کاربر:</b> <code>${request.telegram_user_id}</code>`,
+      telegramUserAdminSummary(
+        user,
+        request.telegram_user_id,
+        request.chat_id,
+        billCount,
+      ),
+      "",
       specialRequestSummary(request),
       "",
       "با تأیید، درخواست فعال می‌شود و در اجرای بعدی سرویس قبض من بررسی خواهد شد.",
@@ -1271,6 +1767,67 @@ async function showAdminSpecialRequest(
           {
             text: "❌ امکان‌پذیر نیست",
             callback_data: `${ADMIN_SPECIAL_REJECT_PREFIX}${request.request_id}`,
+          },
+        ],
+        [{ text: "⬅️ درخواست‌ها", callback_data: ADMIN_SPECIAL_CALLBACK }],
+        [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+      ],
+    },
+  );
+}
+
+async function showAdminSpecialBillChange(
+  env: Env,
+  chatId: string,
+  changeId: string,
+): Promise<void> {
+  const change = await getSpecialBillIdChangeRequest(env.DB, changeId);
+  if (!change) {
+    await sendMessage(env, chatId, "درخواست تغییر شناسه پیدا نشد.");
+    return;
+  }
+  const [request, user, billCount] = await Promise.all([
+    getSpecialLookupRequest(env.DB, change.request_id),
+    getTelegramUser(env.DB, change.telegram_user_id),
+    countUserSpecialLookupRequests(env.DB, change.telegram_user_id),
+  ]);
+  if (!request) {
+    await sendMessage(env, chatId, "قبض مرتبط با این درخواست پیدا نشد.");
+    return;
+  }
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "✏️ <b>بررسی تغییر شناسه قبض</b>",
+      telegramUserAdminSummary(
+        user,
+        change.telegram_user_id,
+        change.chat_id,
+        billCount,
+      ),
+      "",
+      specialBillChangeSummary(change, request),
+      "",
+      "با تأیید، شناسه جدید جایگزین می‌شود و نتایج قبلی این قبض پاک می‌شوند.",
+      "تا قبل از تأیید، شناسه فعلی فعال باقی می‌ماند.",
+    ].join("\n"),
+    {
+      inline_keyboard: [
+        [
+          {
+            text: "🔐 نمایش هر دو شناسه",
+            callback_data: `${ADMIN_BILL_CHANGE_REVEAL_PREFIX}${change.change_id}`,
+          },
+        ],
+        [
+          {
+            text: "✅ تأیید تغییر",
+            callback_data: `${ADMIN_BILL_CHANGE_APPROVE_PREFIX}${change.change_id}`,
+          },
+          {
+            text: "❌ رد تغییر",
+            callback_data: `${ADMIN_BILL_CHANGE_REJECT_PREFIX}${change.change_id}`,
           },
         ],
         [{ text: "⬅️ درخواست‌ها", callback_data: ADMIN_SPECIAL_CALLBACK }],
@@ -3430,6 +3987,13 @@ async function handleCallbackQuery(
     data.startsWith(ADMIN_SPECIAL_REJECT_CONFIRM_PREFIX) ||
     data.startsWith(ADMIN_SPECIAL_REVEAL_PREFIX) ||
     data.startsWith(ADMIN_SPECIAL_REVEAL_CONFIRM_PREFIX) ||
+    data.startsWith(ADMIN_BILL_CHANGE_SHOW_PREFIX) ||
+    data.startsWith(ADMIN_BILL_CHANGE_APPROVE_PREFIX) ||
+    data.startsWith(ADMIN_BILL_CHANGE_REJECT_PREFIX) ||
+    data.startsWith(ADMIN_BILL_CHANGE_APPROVE_CONFIRM_PREFIX) ||
+    data.startsWith(ADMIN_BILL_CHANGE_REJECT_CONFIRM_PREFIX) ||
+    data.startsWith(ADMIN_BILL_CHANGE_REVEAL_PREFIX) ||
+    data.startsWith(ADMIN_BILL_CHANGE_REVEAL_CONFIRM_PREFIX) ||
     data.startsWith(SUPPORT_TETHER_APPROVE_PREFIX) ||
     data.startsWith(SUPPORT_TETHER_REJECT_PREFIX) ||
     data.startsWith(SUPPORT_TETHER_APPROVE_CONFIRM_PREFIX) ||
@@ -3620,6 +4184,217 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
       await rejectBulkDiscoveryBatch(env.DB, batchId);
       await answerCallbackQuery(env, callbackQuery.id, "نتیجه کشف رد شد.");
       await openAdminCities(env, chatId, telegramUserId);
+      return;
+    }
+    if (data.startsWith(ADMIN_BILL_CHANGE_REVEAL_CONFIRM_PREFIX)) {
+      const changeId = data.slice(ADMIN_BILL_CHANGE_REVEAL_CONFIRM_PREFIX.length);
+      const change = await getSpecialBillIdChangeRequest(env.DB, changeId);
+      const request = change
+        ? await getSpecialLookupRequest(env.DB, change.request_id)
+        : null;
+      if (!change || !request) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "درخواست تغییر پیدا نشد.",
+          true,
+        );
+        return;
+      }
+      await answerCallbackQuery(env, callbackQuery.id, "شناسه‌ها نمایش داده شدند.");
+      try {
+        const [currentBillId, newBillId] = await Promise.all([
+          revealBillId(env, request.bill_id_ciphertext),
+          revealBillId(env, change.new_bill_id_ciphertext),
+        ]);
+        await sendMessage(
+          env,
+          chatId,
+          [
+            "🔐 <b>شناسه‌های کامل قبض</b>",
+            `🏷 ${escapeHtml(request.request_label)}`,
+            `🧾 <b>فعلی:</b> <code>${escapeHtml(currentBillId)}</code>`,
+            `🆕 <b>پیشنهادی:</b> <code>${escapeHtml(newBillId)}</code>`,
+            "",
+            "این پیام حاوی اطلاعات حساس است؛ آن را برای شخص دیگری ارسال نکنید.",
+          ].join("\n"),
+          {
+            inline_keyboard: [
+              [
+                {
+                  text: "⬅️ بازگشت به درخواست",
+                  callback_data: `${ADMIN_BILL_CHANGE_SHOW_PREFIX}${changeId}`,
+                },
+              ],
+              [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+            ],
+          },
+        );
+      } catch (error) {
+        await sendMessage(
+          env,
+          chatId,
+          `⚠️ رمزگشایی ناموفق بود: ${escapeHtml(
+            error instanceof Error ? error.message : "خطای نامشخص",
+          )}`,
+        );
+      }
+      return;
+    }
+    if (data.startsWith(ADMIN_BILL_CHANGE_REVEAL_PREFIX)) {
+      const changeId = data.slice(ADMIN_BILL_CHANGE_REVEAL_PREFIX.length);
+      await answerCallbackQuery(env, callbackQuery.id);
+      await sendMessage(
+        env,
+        chatId,
+        "⚠️ <b>تأیید نمایش اطلاعات حساس</b>\n\nشناسه فعلی و شناسه پیشنهادی در تاریخچه این گفت‌وگوی خصوصی نمایش داده می‌شوند. ادامه می‌دهید؟",
+        {
+          inline_keyboard: [
+            [
+              {
+                text: "✅ بله، نمایش بده",
+                callback_data: `${ADMIN_BILL_CHANGE_REVEAL_CONFIRM_PREFIX}${changeId}`,
+              },
+              {
+                text: "❌ انصراف",
+                callback_data: `${ADMIN_BILL_CHANGE_SHOW_PREFIX}${changeId}`,
+              },
+            ],
+            [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+          ],
+        },
+      );
+      return;
+    }
+    if (
+      data.startsWith(ADMIN_BILL_CHANGE_APPROVE_CONFIRM_PREFIX) ||
+      data.startsWith(ADMIN_BILL_CHANGE_REJECT_CONFIRM_PREFIX)
+    ) {
+      const approved = data.startsWith(
+        ADMIN_BILL_CHANGE_APPROVE_CONFIRM_PREFIX,
+      );
+      const prefix = approved
+        ? ADMIN_BILL_CHANGE_APPROVE_CONFIRM_PREFIX
+        : ADMIN_BILL_CHANGE_REJECT_CONFIRM_PREFIX;
+      const changeId = data.slice(prefix.length);
+      try {
+        const result = await decideSpecialBillIdChangeRequest(
+          env.DB,
+          changeId,
+          approved,
+          telegramUserId,
+        );
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          approved ? "تغییر شناسه تأیید شد." : "تغییر شناسه رد شد.",
+        );
+        let ownerMessage: string;
+        if (approved) {
+          let newBillId = maskBillId(result.request.bill_id_last4);
+          try {
+            newBillId = await revealBillId(
+              env,
+              result.request.bill_id_ciphertext,
+            );
+          } catch {
+            // Masked value is still safe and useful when decryption fails.
+          }
+          ownerMessage = [
+            `✅ تغییر شناسه قبض «${escapeHtml(result.request.request_label)}» تأیید شد.`,
+            `شناسه جدید: <code>${escapeHtml(newBillId)}</code>`,
+            "نتایج قبلی پاک شدند و استعلام بعدی با شناسه جدید انجام می‌شود.",
+          ].join("\n");
+        } else {
+          ownerMessage = [
+            `❌ تغییر شناسه قبض «${escapeHtml(result.request.request_label)}» تأیید نشد.`,
+            "شناسه قبلی بدون تغییر فعال باقی مانده است.",
+          ].join("\n");
+        }
+        await sendMessage(
+          env,
+          result.request.chat_id,
+          ownerMessage,
+          mainMenuFor(env, result.request.telegram_user_id),
+        );
+        await openAdminSpecialRequests(env, chatId, telegramUserId);
+      } catch (error) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "ثبت تصمیم انجام نشد.",
+          true,
+        );
+        await sendMessage(
+          env,
+          chatId,
+          `⚠️ ${escapeHtml(
+            error instanceof Error ? error.message : "خطای نامشخص",
+          )}`,
+        );
+      }
+      return;
+    }
+    if (
+      data.startsWith(ADMIN_BILL_CHANGE_APPROVE_PREFIX) ||
+      data.startsWith(ADMIN_BILL_CHANGE_REJECT_PREFIX)
+    ) {
+      const approved = data.startsWith(ADMIN_BILL_CHANGE_APPROVE_PREFIX);
+      const prefix = approved
+        ? ADMIN_BILL_CHANGE_APPROVE_PREFIX
+        : ADMIN_BILL_CHANGE_REJECT_PREFIX;
+      const changeId = data.slice(prefix.length);
+      const change = await getSpecialBillIdChangeRequest(env.DB, changeId);
+      const request = change
+        ? await getSpecialLookupRequest(env.DB, change.request_id)
+        : null;
+      if (!change || !request || change.status !== "pending") {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "این درخواست دیگر در انتظار بررسی نیست.",
+          true,
+        );
+        return;
+      }
+      await answerCallbackQuery(env, callbackQuery.id);
+      await sendMessage(
+        env,
+        chatId,
+        [
+          "⚠️ <b>تأیید تصمیم تغییر شناسه</b>",
+          specialBillChangeSummary(change, request),
+          "",
+          approved
+            ? "شناسه جدید جایگزین شود؟ نتایج و یادآوری‌های شناسه قبلی پاک می‌شوند."
+            : "درخواست تغییر رد شود؟ شناسه قبلی بدون تغییر فعال می‌ماند.",
+        ].join("\n"),
+        {
+          inline_keyboard: [
+            [
+              {
+                text: approved ? "✅ بله، اعمال کن" : "✅ بله، رد کن",
+                callback_data: `${
+                  approved
+                    ? ADMIN_BILL_CHANGE_APPROVE_CONFIRM_PREFIX
+                    : ADMIN_BILL_CHANGE_REJECT_CONFIRM_PREFIX
+                }${changeId}`,
+              },
+              {
+                text: "❌ انصراف",
+                callback_data: `${ADMIN_BILL_CHANGE_SHOW_PREFIX}${changeId}`,
+              },
+            ],
+            [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+          ],
+        },
+      );
+      return;
+    }
+    if (data.startsWith(ADMIN_BILL_CHANGE_SHOW_PREFIX)) {
+      const changeId = data.slice(ADMIN_BILL_CHANGE_SHOW_PREFIX.length);
+      await answerCallbackQuery(env, callbackQuery.id, "نمایش درخواست تغییر");
+      await showAdminSpecialBillChange(env, chatId, changeId);
       return;
     }
     if (data.startsWith(ADMIN_SPECIAL_REVEAL_CONFIRM_PREFIX)) {
@@ -4065,8 +4840,14 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
     data === SPECIAL_HOME_CALLBACK ||
     data === SPECIAL_ADD_CALLBACK ||
     data === SPECIAL_SUBMIT_CALLBACK ||
+    data === SPECIAL_BILL_CHANGE_SUBMIT_CALLBACK ||
     data === SPECIAL_CANCEL_CALLBACK ||
     data.startsWith(SPECIAL_VIEW_PREFIX) ||
+    data.startsWith(SPECIAL_EDIT_LABEL_PREFIX) ||
+    data.startsWith(SPECIAL_EDIT_PROVINCE_PREFIX) ||
+    data.startsWith(SPECIAL_EDIT_COUNTY_PREFIX) ||
+    data.startsWith(SPECIAL_EDIT_BILL_ID_PREFIX) ||
+    data.startsWith(SPECIAL_EDIT_PREFIX) ||
     data.startsWith(SPECIAL_DELETE_PREFIX) ||
     data.startsWith(SPECIAL_DELETE_CONFIRM_PREFIX) ||
     data.startsWith(SPECIAL_REMINDER_PREFIX) ||
@@ -4075,6 +4856,115 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
     const authorized = await ensureAuthorizedUser(env, chatId, telegramUserId);
     if (!authorized) {
       await answerCallbackQuery(env, callbackQuery.id);
+      return;
+    }
+    if (data === SPECIAL_BILL_CHANGE_SUBMIT_CALLBACK) {
+      const flow = await getSpecialLookupFlow(env.DB, telegramUserId);
+      if (!flow || flow.state !== "confirm_bill_id_change") {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "اطلاعات درخواست تغییر منقضی شده است.",
+          true,
+        );
+        return;
+      }
+      try {
+        const change = await createSpecialBillIdChangeRequest(env.DB, flow);
+        await clearSpecialLookupFlow(env.DB, telegramUserId);
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "درخواست تغییر شناسه ارسال شد.",
+        );
+        await sendMessage(
+          env,
+          chatId,
+          [
+            "✅ درخواست تغییر شناسه قبض برای مدیر ارسال شد.",
+            "تا زمان اعلام نتیجه، شناسه فعلی بدون تغییر فعال باقی می‌ماند.",
+          ].join("\n"),
+          mainMenuFor(env, telegramUserId),
+        );
+        await notifyAdminSpecialBillChange(env, change);
+      } catch (error) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "ارسال درخواست تغییر ناموفق بود.",
+          true,
+        );
+        await sendMessage(
+          env,
+          chatId,
+          `⚠️ ${escapeHtml(
+            error instanceof Error ? error.message : "خطای نامشخص",
+          )}`,
+        );
+      }
+      return;
+    }
+    if (data.startsWith(SPECIAL_EDIT_LABEL_PREFIX)) {
+      const requestId = data.slice(SPECIAL_EDIT_LABEL_PREFIX.length);
+      await answerCallbackQuery(env, callbackQuery.id, "ویرایش نام قبض");
+      await beginSpecialMetadataEdit(
+        env,
+        chatId,
+        telegramUserId,
+        requestId,
+        "request_label",
+      );
+      return;
+    }
+    if (data.startsWith(SPECIAL_EDIT_PROVINCE_PREFIX)) {
+      const requestId = data.slice(SPECIAL_EDIT_PROVINCE_PREFIX.length);
+      await answerCallbackQuery(env, callbackQuery.id, "ویرایش استان");
+      await beginSpecialMetadataEdit(
+        env,
+        chatId,
+        telegramUserId,
+        requestId,
+        "province",
+      );
+      return;
+    }
+    if (data.startsWith(SPECIAL_EDIT_COUNTY_PREFIX)) {
+      const requestId = data.slice(SPECIAL_EDIT_COUNTY_PREFIX.length);
+      await answerCallbackQuery(env, callbackQuery.id, "ویرایش شهرستان");
+      await beginSpecialMetadataEdit(
+        env,
+        chatId,
+        telegramUserId,
+        requestId,
+        "county",
+      );
+      return;
+    }
+    if (data.startsWith(SPECIAL_EDIT_BILL_ID_PREFIX)) {
+      const requestId = data.slice(SPECIAL_EDIT_BILL_ID_PREFIX.length);
+      await answerCallbackQuery(env, callbackQuery.id, "تغییر شناسه قبض");
+      try {
+        await beginSpecialBillIdEdit(
+          env,
+          chatId,
+          telegramUserId,
+          requestId,
+        );
+      } catch (error) {
+        await sendMessage(
+          env,
+          chatId,
+          `⚠️ ${escapeHtml(
+            error instanceof Error ? error.message : "شروع ویرایش ناموفق بود.",
+          )}`,
+        );
+      }
+      return;
+    }
+    if (data.startsWith(SPECIAL_EDIT_PREFIX)) {
+      const requestId = data.slice(SPECIAL_EDIT_PREFIX.length);
+      await answerCallbackQuery(env, callbackQuery.id, "ویرایش قبض");
+      await openSpecialEditMenu(env, chatId, telegramUserId, requestId);
       return;
     }
     if (data.startsWith(SPECIAL_DELETE_CONFIRM_PREFIX)) {
@@ -4189,9 +5079,20 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
       return;
     }
     if (data === SPECIAL_CANCEL_CALLBACK) {
+      const flow = await getSpecialLookupFlow(env.DB, telegramUserId);
+      const targetRequestId = flow?.target_request_id ?? "";
       await clearSpecialLookupFlow(env.DB, telegramUserId);
-      await answerCallbackQuery(env, callbackQuery.id, "افزودن قبض لغو شد.");
-      await openSpecialLookupHome(env, chatId, telegramUserId);
+      await answerCallbackQuery(env, callbackQuery.id, "عملیات لغو شد.");
+      if (targetRequestId) {
+        await openSpecialEditMenu(
+          env,
+          chatId,
+          telegramUserId,
+          targetRequestId,
+        );
+      } else {
+        await openSpecialLookupHome(env, chatId, telegramUserId);
+      }
       return;
     }
     const flow = await getSpecialLookupFlow(env.DB, telegramUserId);
