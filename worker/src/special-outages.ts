@@ -1,4 +1,5 @@
 import { revealBillId, type SpecialLookupRequest } from "./special-requests";
+import { recordRegionFetchObservation } from "./regions";
 import type { D1Database, Env } from "./types";
 
 export interface SpecialFetchTarget {
@@ -104,7 +105,8 @@ async function getServiceRequest(
     "SELECT request_id, telegram_user_id, chat_id, province, county, request_label, " +
       "bill_id_ciphertext, bill_id_hash, bill_id_last4, status, admin_note, provider_key, " +
       "created_at, updated_at, decided_at, reminder_minutes, last_fetched_at, " +
-      "last_fetch_status, last_error FROM special_lookup_requests WHERE request_id = ?",
+      "last_fetch_status, last_error, observed_region_id, observed_province, " +
+      "observed_county FROM special_lookup_requests WHERE request_id = ?",
   ).bind(requestId).first<SpecialRequestServiceRow>();
 }
 
@@ -113,7 +115,8 @@ export async function listSpecialFetchTargets(env: Env): Promise<SpecialFetchTar
     "SELECT request_id, telegram_user_id, chat_id, province, county, request_label, " +
       "bill_id_ciphertext, bill_id_hash, bill_id_last4, status, admin_note, provider_key, " +
       "created_at, updated_at, decided_at, reminder_minutes, last_fetched_at, " +
-      "last_fetch_status, last_error FROM special_lookup_requests " +
+      "last_fetch_status, last_error, observed_region_id, observed_province, " +
+      "observed_county FROM special_lookup_requests " +
       "WHERE status = 'active' ORDER BY created_at ASC",
   ).all<SpecialRequestServiceRow>();
 
@@ -282,6 +285,18 @@ export async function synchronizeSpecialOutages(
         "UPDATE special_lookup_requests SET last_fetched_at = ?, last_fetch_status = ?, " +
           "last_error = ?, provider_key = 'bargheman', updated_at = ? WHERE request_id = ?",
       ).bind(fetchedAt, status, errorText, fetchedAt, requestId).run();
+      try {
+        await recordRegionFetchObservation(
+          env.DB,
+          request,
+          fetchedAt,
+          false,
+          [],
+        );
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        errors.push(`${requestId}: region catalog update failed: ${detail}`);
+      }
       processed += 1;
       continue;
     }
@@ -311,6 +326,18 @@ export async function synchronizeSpecialOutages(
       ).bind(fetchedAt, fetchedAt, requestId),
     ];
     await env.DB.batch(statements);
+    try {
+      await recordRegionFetchObservation(
+        env.DB,
+        request,
+        fetchedAt,
+        true,
+        current,
+      );
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      errors.push(`${requestId}: region catalog update failed: ${detail}`);
+    }
     processed += 1;
 
     const previousSignature = stableOutageSignature(previous);
@@ -374,6 +401,7 @@ export async function listDueSpecialReminders(
       "r.request_label, r.bill_id_ciphertext, r.bill_id_hash, r.bill_id_last4, r.status, " +
       "r.admin_note, r.provider_key, r.created_at, r.updated_at, r.decided_at, " +
       "r.reminder_minutes, r.last_fetched_at, r.last_fetch_status, r.last_error, " +
+      "r.observed_region_id, r.observed_province, r.observed_county, " +
       "o.outage_key, o.outage_date, o.from_time, o.to_time, o.start_at_utc, o.address, " +
       "o.description, o.provider_outage_id, o.fetched_at " +
       "FROM special_lookup_requests r JOIN special_outage_results o ON o.request_id = r.request_id " +

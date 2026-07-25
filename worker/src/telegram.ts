@@ -6,6 +6,7 @@ import {
   ADMIN_UPDATES_BUTTON,
   ADMIN_SPECIAL_REQUESTS_BUTTON,
   ADMIN_FEATURE_CONTROLS_BUTTON,
+  ADMIN_REGIONS_BUTTON,
   ADMIN_ADD_CITY_BUTTON,
   ADMIN_AUTO_SOURCE_BUTTON,
   ADMIN_MANUAL_SOURCE_BUTTON,
@@ -154,6 +155,15 @@ import {
 } from "./database";
 import { normalizePersianText, toPersianDigits } from "./persian";
 import { getProvince, listActiveProvinces } from "./provinces";
+import {
+  getRegionCatalog,
+  linkRegionCatalogToCity,
+  listRegionCatalog,
+  listRegionCatalogAudit,
+  setRegionCatalogStatus,
+  type RegionCatalogRecord,
+  type RegionCatalogStatus,
+} from "./regions";
 import type {
   AuthorizedPersonalProfile,
   Env,
@@ -227,6 +237,15 @@ const ADMIN_FEATURES_CALLBACK = "admin_features";
 const ADMIN_FEATURE_GLOBAL_TOGGLE_PREFIX = "afg:";
 const ADMIN_FEATURE_USER_PREFIX = "afu:";
 const ADMIN_FEATURE_USER_SET_PREFIX = "afus:";
+const ADMIN_REGIONS_CALLBACK = "admin_regions";
+const ADMIN_REGION_SHOW_PREFIX = "rcs:";
+const ADMIN_REGION_APPROVE_PREFIX = "rca:";
+const ADMIN_REGION_DISABLE_PREFIX = "rcd:";
+const ADMIN_REGION_REJECT_PREFIX = "rcr:";
+const ADMIN_REGION_LINK_PREFIX = "rcl:";
+const ADMIN_REGION_LINK_CITY_PREFIX = "rclc:";
+const ADMIN_REGION_ADD_PREFIX = "rcn:";
+const ADMIN_REGION_ADD_PROVINCE_PREFIX = "rcnp:";
 const ADMIN_SPECIAL_SHOW_PREFIX = "admin_special_show:";
 const ADMIN_SPECIAL_APPROVE_PREFIX = "admin_special_approve:";
 const ADMIN_SPECIAL_REJECT_PREFIX = "admin_special_reject:";
@@ -4055,6 +4074,290 @@ async function openAdminUserFeatures(
   );
 }
 
+
+function regionStatusLabel(status: RegionCatalogStatus): string {
+  if (status === "approved") return "تأییدشده";
+  if (status === "disabled") return "غیرفعال";
+  if (status === "rejected") return "ردشده";
+  return "در انتظار بررسی";
+}
+
+function regionStatusEmoji(status: RegionCatalogStatus): string {
+  if (status === "approved") return "✅";
+  if (status === "disabled") return "⛔";
+  if (status === "rejected") return "❌";
+  return "🟡";
+}
+
+function formatRegionDate(value: string | null): string {
+  return value ? formatTehranDateTime(value) : "ثبت نشده";
+}
+
+async function openAdminRegions(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+): Promise<void> {
+  if (!isAdmin(env, telegramUserId)) {
+    await sendMessage(env, chatId, "دسترسی مدیریت برای این حساب فعال نیست.");
+    return;
+  }
+
+  const regions = await listRegionCatalog(env.DB, 80);
+  const observedCount = regions.filter(
+    (region) => region.status === "observed",
+  ).length;
+  const approvedCount = regions.filter(
+    (region) => region.status === "approved",
+  ).length;
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = regions.map(
+    (region) => [
+      {
+        text: [
+          regionStatusEmoji(region.status),
+          `${region.province_label} / ${region.county_label}`.slice(0, 38),
+          `(${toPersianDigits(region.bill_count)})`,
+        ].join(" "),
+        callback_data: `${ADMIN_REGION_SHOW_PREFIX}${region.region_id}`,
+      },
+    ],
+  );
+
+  rows.push([
+    { text: "🔄 تازه‌سازی", callback_data: ADMIN_REGIONS_CALLBACK },
+  ]);
+  rows.push([
+    { text: "⬅️ پنل مدیریت", callback_data: ADMIN_HOME_CALLBACK },
+  ]);
+  rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+
+  await sendMessage(
+    env,
+    chatId,
+    regions.length > 0
+      ? [
+          "🗺 <b>کاتالوگ مناطق قبض</b>",
+          "",
+          `🟡 <b>در انتظار بررسی:</b> ${toPersianDigits(observedCount)}`,
+          `✅ <b>تأییدشده:</b> ${toPersianDigits(approvedCount)}`,
+          `📚 <b>کل مناطق:</b> ${toPersianDigits(regions.length)}`,
+          "",
+          "مناطق فقط پس از Fetch قبض ثبت می‌شوند و هیچ منطقه‌ای خودکار وارد منوی عمومی شهرها نمی‌شود.",
+          "برای مشاهده آمار، تأیید، اتصال به شهر یا افزودن زیر استان روی منطقه بزنید.",
+        ].join("\n")
+      : [
+          "🗺 <b>کاتالوگ مناطق قبض</b>",
+          "",
+          "هنوز منطقه‌ای از Fetch قبض‌ها مشاهده نشده است.",
+          "پس از اولین Fetch موفق یا ناموفق قبض، استان و شهرستان ثبت می‌شود.",
+        ].join("\n"),
+    { inline_keyboard: rows },
+  );
+}
+
+async function openAdminRegion(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+  regionId: string,
+): Promise<void> {
+  if (!isAdmin(env, telegramUserId)) {
+    await sendMessage(env, chatId, "دسترسی مدیریت برای این حساب فعال نیست.");
+    return;
+  }
+
+  const [region, audit] = await Promise.all([
+    getRegionCatalog(env.DB, regionId),
+    listRegionCatalogAudit(env.DB, regionId, 5),
+  ]);
+  if (!region) {
+    await sendMessage(
+      env,
+      chatId,
+      "منطقه پیدا نشد.",
+      {
+        inline_keyboard: [
+          [{ text: "⬅️ کاتالوگ مناطق", callback_data: ADMIN_REGIONS_CALLBACK }],
+          [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+        ],
+      },
+    );
+    return;
+  }
+
+  const linkedCity = region.linked_city_key
+    ? await getManagedCity(env.DB, region.linked_city_key)
+    : null;
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = [];
+
+  if (region.status !== "approved") {
+    rows.push([
+      {
+        text: "✅ تأیید منطقه",
+        callback_data: `${ADMIN_REGION_APPROVE_PREFIX}${region.region_id}`,
+      },
+    ]);
+  }
+  rows.push([
+    {
+      text: "🔗 اتصال به شهر موجود",
+      callback_data: `${ADMIN_REGION_LINK_PREFIX}${region.region_id}`,
+    },
+  ]);
+  rows.push([
+    {
+      text: "➕ افزودن شهر زیر استان",
+      callback_data: `${ADMIN_REGION_ADD_PREFIX}${region.region_id}`,
+    },
+  ]);
+  if (region.status !== "disabled") {
+    rows.push([
+      {
+        text: "⛔ غیرفعال‌کردن",
+        callback_data: `${ADMIN_REGION_DISABLE_PREFIX}${region.region_id}`,
+      },
+    ]);
+  }
+  if (region.status !== "rejected") {
+    rows.push([
+      {
+        text: "❌ رد منطقه",
+        callback_data: `${ADMIN_REGION_REJECT_PREFIX}${region.region_id}`,
+      },
+    ]);
+  }
+  rows.push([
+    { text: "⬅️ کاتالوگ مناطق", callback_data: ADMIN_REGIONS_CALLBACK },
+  ]);
+  rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+
+  const auditLines = audit.map((entry) =>
+    `• ${escapeHtml(entry.action_type)} — ${escapeHtml(entry.previous_status)} ← ${escapeHtml(entry.new_status)} — ${escapeHtml(formatRegionDate(entry.created_at))}`,
+  );
+
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "🗺 <b>جزئیات منطقه قبض</b>",
+      "",
+      `🗺 <b>استان:</b> ${escapeHtml(region.province_label)}`,
+      `🏙 <b>شهرستان:</b> ${escapeHtml(region.county_label)}`,
+      `${regionStatusEmoji(region.status)} <b>وضعیت:</b> ${regionStatusLabel(region.status)}`,
+      `🔗 <b>شهر متصل:</b> ${linkedCity ? `${escapeHtml(linkedCity.province_label)} / ${escapeHtml(linkedCity.label)}` : "ندارد"}`,
+      "",
+      `🧾 <b>تعداد قبض:</b> ${toPersianDigits(region.bill_count)}`,
+      `👥 <b>تعداد کاربر:</b> ${toPersianDigits(region.user_count)}`,
+      `✅ <b>Fetch موفق:</b> ${toPersianDigits(region.fetch_success_count)}`,
+      `❌ <b>Fetch ناموفق:</b> ${toPersianDigits(region.fetch_failure_count)}`,
+      `⚡ <b>خاموشی یکتا:</b> ${toPersianDigits(region.outage_count)}`,
+      "",
+      `👁 <b>اولین مشاهده:</b> ${escapeHtml(formatRegionDate(region.first_seen_at))}`,
+      `👁 <b>آخرین مشاهده:</b> ${escapeHtml(formatRegionDate(region.last_seen_at))}`,
+      `🔄 <b>اولین Fetch:</b> ${escapeHtml(formatRegionDate(region.first_fetch_at))}`,
+      `🔄 <b>آخرین Fetch:</b> ${escapeHtml(formatRegionDate(region.last_fetch_at))}`,
+      `⚡ <b>اولین خاموشی:</b> ${escapeHtml(formatRegionDate(region.first_outage_at))}`,
+      `⚡ <b>آخرین خاموشی:</b> ${escapeHtml(formatRegionDate(region.last_outage_at))}`,
+      ...(auditLines.length > 0
+        ? ["", "<b>آخرین تصمیم‌ها:</b>", ...auditLines]
+        : []),
+      "",
+      "تأیید منطقه به‌تنهایی آن را عمومی نمی‌کند. اتصال به شهر موجود یا افزودن شهر نیز تا فعال‌شدن منابع آن شهر، چیزی را وارد منوی عمومی نمی‌کند.",
+    ].join("\n"),
+    { inline_keyboard: rows },
+  );
+}
+
+async function openAdminRegionLinkCities(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+  regionId: string,
+): Promise<void> {
+  const region = await getRegionCatalog(env.DB, regionId);
+  if (!region || !isAdmin(env, telegramUserId)) {
+    await sendMessage(env, chatId, "منطقه پیدا نشد یا دسترسی کافی نیست.");
+    return;
+  }
+
+  const cities = await listManagedCities(env.DB);
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = cities.slice(0, 80).map(
+    (city) => [
+      {
+        text: `${city.is_active === 1 ? "🟢" : "⚪️"} ${city.province_label} / ${city.label}`.slice(0, 55),
+        callback_data:
+          `${ADMIN_REGION_LINK_CITY_PREFIX}${region.region_id}:${city.key}`,
+      },
+    ],
+  );
+  rows.push([
+    {
+      text: "⬅️ بازگشت به منطقه",
+      callback_data: `${ADMIN_REGION_SHOW_PREFIX}${region.region_id}`,
+    },
+  ]);
+  rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "🔗 <b>اتصال منطقه به شهر موجود</b>",
+      "",
+      `منطقه: ${escapeHtml(region.province_label)} / ${escapeHtml(region.county_label)}`,
+      "این اتصال فقط رابطه کاتالوگ را ثبت می‌کند و وضعیت فعال یا غیرفعال شهر را تغییر نمی‌دهد.",
+    ].join("\n"),
+    { inline_keyboard: rows },
+  );
+}
+
+async function openAdminRegionAddProvince(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+  regionId: string,
+): Promise<void> {
+  const [region, provinces] = await Promise.all([
+    getRegionCatalog(env.DB, regionId),
+    listActiveProvinces(env.DB),
+  ]);
+  if (!region || !isAdmin(env, telegramUserId)) {
+    await sendMessage(env, chatId, "منطقه پیدا نشد یا دسترسی کافی نیست.");
+    return;
+  }
+
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = provinces.map(
+    (province) => [
+      {
+        text: `🗺 ${province.label}`,
+        callback_data:
+          `${ADMIN_REGION_ADD_PROVINCE_PREFIX}${region.region_id}:${province.key}`,
+      },
+    ],
+  );
+  rows.push([
+    {
+      text: "⬅️ بازگشت به منطقه",
+      callback_data: `${ADMIN_REGION_SHOW_PREFIX}${region.region_id}`,
+    },
+  ]);
+  rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "➕ <b>افزودن شهر از منطقه مشاهده‌شده</b>",
+      "",
+      `نام پیشنهادی شهر: <b>${escapeHtml(region.county_label)}</b>`,
+      "استان مقصد را انتخاب کنید.",
+      "",
+      "شهر ابتدا غیرفعال و در وضعیت «در انتظار کشف منابع» ساخته می‌شود؛ بنابراین خودکار در منوی عمومی نمایش داده نخواهد شد.",
+    ].join("\n"),
+    { inline_keyboard: rows },
+  );
+}
+
 async function openAdminHome(
   env: Env,
   chatId: string,
@@ -4988,9 +5291,18 @@ async function handleCallbackQuery(
     data === ADMIN_DISCOVER_ALL_CALLBACK ||
     data === ADMIN_SPECIAL_CALLBACK ||
     data === ADMIN_FEATURES_CALLBACK ||
+    data === ADMIN_REGIONS_CALLBACK ||
     data.startsWith(ADMIN_FEATURE_GLOBAL_TOGGLE_PREFIX) ||
     data.startsWith(ADMIN_FEATURE_USER_SET_PREFIX) ||
     data.startsWith(ADMIN_FEATURE_USER_PREFIX) ||
+    data.startsWith(ADMIN_REGION_SHOW_PREFIX) ||
+    data.startsWith(ADMIN_REGION_APPROVE_PREFIX) ||
+    data.startsWith(ADMIN_REGION_DISABLE_PREFIX) ||
+    data.startsWith(ADMIN_REGION_REJECT_PREFIX) ||
+    data.startsWith(ADMIN_REGION_LINK_PREFIX) ||
+    data.startsWith(ADMIN_REGION_LINK_CITY_PREFIX) ||
+    data.startsWith(ADMIN_REGION_ADD_PREFIX) ||
+    data.startsWith(ADMIN_REGION_ADD_PROVINCE_PREFIX) ||
     data.startsWith(ADMIN_OPERATION_CONFIRM_PREFIX) ||
     data.startsWith(ADMIN_BULK_ACCEPT_PREFIX) ||
     data.startsWith(ADMIN_BULK_REJECT_PREFIX) ||
@@ -5056,6 +5368,258 @@ async function handleCallbackQuery(
     if (data === ADMIN_FEATURES_CALLBACK) {
       await answerCallbackQuery(env, callbackQuery.id, "تنظیم قابلیت‌ها");
       await openAdminFeatureControls(env, chatId, telegramUserId);
+      return;
+    }
+    if (data === ADMIN_REGIONS_CALLBACK) {
+      await answerCallbackQuery(env, callbackQuery.id, "کاتالوگ مناطق");
+      await openAdminRegions(env, chatId, telegramUserId);
+      return;
+    }
+    if (data.startsWith(ADMIN_REGION_LINK_CITY_PREFIX)) {
+      const value = data.slice(ADMIN_REGION_LINK_CITY_PREFIX.length);
+      const [regionId = "", cityKey = ""] = value.split(":", 2);
+      if (
+        !/^[a-f0-9]{24}$/i.test(regionId) ||
+        !/^[a-z0-9_-]{1,50}$/i.test(cityKey)
+      ) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "شناسه اتصال نامعتبر است.",
+          true,
+        );
+        return;
+      }
+      const city = await getManagedCity(env.DB, cityKey);
+      const region = await getRegionCatalog(env.DB, regionId);
+      if (!city || !region) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "شهر یا منطقه پیدا نشد.",
+          true,
+        );
+        return;
+      }
+      await linkRegionCatalogToCity(
+        env.DB,
+        regionId,
+        city.province_key,
+        city.key,
+        telegramUserId,
+      );
+      await answerCallbackQuery(env, callbackQuery.id, "منطقه به شهر متصل شد.");
+      await openAdminRegion(env, chatId, telegramUserId, regionId);
+      return;
+    }
+    if (data.startsWith(ADMIN_REGION_ADD_PROVINCE_PREFIX)) {
+      const value = data.slice(ADMIN_REGION_ADD_PROVINCE_PREFIX.length);
+      const [regionId = "", provinceKey = ""] = value.split(":", 2);
+      if (
+        !/^[a-f0-9]{24}$/i.test(regionId) ||
+        !/^[a-z0-9_-]{1,40}$/i.test(provinceKey)
+      ) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "شناسه استان یا منطقه نامعتبر است.",
+          true,
+        );
+        return;
+      }
+      const [region, province] = await Promise.all([
+        getRegionCatalog(env.DB, regionId),
+        getProvince(env.DB, provinceKey),
+      ]);
+      if (!region || !province || province.is_active !== 1) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "استان یا منطقه پیدا نشد.",
+          true,
+        );
+        return;
+      }
+
+      const existing = await findCityByLabel(
+        env.DB,
+        region.county_label,
+        provinceKey,
+      );
+      if (existing) {
+        await linkRegionCatalogToCity(
+          env.DB,
+          regionId,
+          existing.province_key,
+          existing.key,
+          telegramUserId,
+          "link_existing_during_add",
+        );
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "شهر موجود بود و منطقه به آن متصل شد.",
+        );
+        await openAdminRegion(env, chatId, telegramUserId, regionId);
+        return;
+      }
+
+      const cityKey = await generateCityKey(
+        region.county_label,
+        provinceKey,
+      );
+      await requestCityDiscovery(
+        env.DB,
+        cityKey,
+        region.county_label,
+        provinceKey,
+      );
+      await linkRegionCatalogToCity(
+        env.DB,
+        regionId,
+        provinceKey,
+        cityKey,
+        telegramUserId,
+        "add_city_requested",
+      );
+      await answerCallbackQuery(
+        env,
+        callbackQuery.id,
+        "شهر در انتظار کشف منابع ساخته شد.",
+      );
+      await sendMessage(
+        env,
+        chatId,
+        [
+          "✅ <b>شهر از روی منطقه ساخته شد</b>",
+          `🗺 <b>استان:</b> ${escapeHtml(province.label)}`,
+          `🏙 <b>شهر:</b> ${escapeHtml(region.county_label)}`,
+          "",
+          "شهر فعلاً غیرفعال و در انتظار کشف منابع است؛ بنابراین در منوی عمومی کاربران نمایش داده نمی‌شود.",
+        ].join("\n"),
+        {
+          inline_keyboard: [
+            [
+              {
+                text: "🔎 کشف منابع الان",
+                callback_data: ADMIN_DISCOVER_PENDING_CALLBACK,
+              },
+            ],
+            [
+              {
+                text: "⬅️ بازگشت به منطقه",
+                callback_data: `${ADMIN_REGION_SHOW_PREFIX}${regionId}`,
+              },
+            ],
+            [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+          ],
+        },
+      );
+      return;
+    }
+    if (data.startsWith(ADMIN_REGION_SHOW_PREFIX)) {
+      const regionId = data.slice(ADMIN_REGION_SHOW_PREFIX.length);
+      if (!/^[a-f0-9]{24}$/i.test(regionId)) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "شناسه منطقه نامعتبر است.",
+          true,
+        );
+        return;
+      }
+      await answerCallbackQuery(env, callbackQuery.id, "جزئیات منطقه");
+      await openAdminRegion(env, chatId, telegramUserId, regionId);
+      return;
+    }
+    if (data.startsWith(ADMIN_REGION_LINK_PREFIX)) {
+      const regionId = data.slice(ADMIN_REGION_LINK_PREFIX.length);
+      if (!/^[a-f0-9]{24}$/i.test(regionId)) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "شناسه منطقه نامعتبر است.",
+          true,
+        );
+        return;
+      }
+      await answerCallbackQuery(env, callbackQuery.id, "فهرست شهرها");
+      await openAdminRegionLinkCities(
+        env,
+        chatId,
+        telegramUserId,
+        regionId,
+      );
+      return;
+    }
+    if (data.startsWith(ADMIN_REGION_ADD_PREFIX)) {
+      const regionId = data.slice(ADMIN_REGION_ADD_PREFIX.length);
+      if (!/^[a-f0-9]{24}$/i.test(regionId)) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "شناسه منطقه نامعتبر است.",
+          true,
+        );
+        return;
+      }
+      await answerCallbackQuery(env, callbackQuery.id, "انتخاب استان");
+      await openAdminRegionAddProvince(
+        env,
+        chatId,
+        telegramUserId,
+        regionId,
+      );
+      return;
+    }
+    if (
+      data.startsWith(ADMIN_REGION_APPROVE_PREFIX) ||
+      data.startsWith(ADMIN_REGION_DISABLE_PREFIX) ||
+      data.startsWith(ADMIN_REGION_REJECT_PREFIX)
+    ) {
+      let status: RegionCatalogStatus;
+      let prefix: string;
+      if (data.startsWith(ADMIN_REGION_APPROVE_PREFIX)) {
+        status = "approved";
+        prefix = ADMIN_REGION_APPROVE_PREFIX;
+      } else if (data.startsWith(ADMIN_REGION_DISABLE_PREFIX)) {
+        status = "disabled";
+        prefix = ADMIN_REGION_DISABLE_PREFIX;
+      } else {
+        status = "rejected";
+        prefix = ADMIN_REGION_REJECT_PREFIX;
+      }
+      const regionId = data.slice(prefix.length);
+      if (!/^[a-f0-9]{24}$/i.test(regionId)) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "شناسه منطقه نامعتبر است.",
+          true,
+        );
+        return;
+      }
+      const updated = await setRegionCatalogStatus(
+        env.DB,
+        regionId,
+        status,
+        telegramUserId,
+      );
+      if (!updated) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "منطقه پیدا نشد.",
+          true,
+        );
+        return;
+      }
+      await answerCallbackQuery(
+        env,
+        callbackQuery.id,
+        `وضعیت منطقه: ${regionStatusLabel(status)}`,
+      );
+      await openAdminRegion(env, chatId, telegramUserId, regionId);
       return;
     }
     if (data.startsWith(ADMIN_FEATURE_GLOBAL_TOGGLE_PREFIX)) {
@@ -6532,6 +7096,12 @@ async function handleTextMessage(
   if (text === ADMIN_FEATURE_CONTROLS_BUTTON) {
     if (!telegramUserId) return;
     await openAdminFeatureControls(env, chatId, telegramUserId);
+    return;
+  }
+
+  if (text === ADMIN_REGIONS_BUTTON) {
+    if (!telegramUserId) return;
+    await openAdminRegions(env, chatId, telegramUserId);
     return;
   }
 
