@@ -5,6 +5,7 @@ import {
   ADMIN_CITIES_BUTTON,
   ADMIN_UPDATES_BUTTON,
   ADMIN_SPECIAL_REQUESTS_BUTTON,
+  ADMIN_FEATURE_CONTROLS_BUTTON,
   ADMIN_ADD_CITY_BUTTON,
   ADMIN_AUTO_SOURCE_BUTTON,
   ADMIN_MANUAL_SOURCE_BUTTON,
@@ -116,9 +117,13 @@ import {
   getPersonalOutageProfile,
   getPersonalizationFlow,
   getTelegramUser,
+  getUserFeatureStatus,
+  getUserFeatureStatuses,
   listAuthorizedPersonalProfilesByCity,
   listAuthorizedPersonalProfilesWithReminders,
-  listAuthorizedTelegramUsers,
+  listFeatureControlAudit,
+  listFeatureControlStatuses,
+  listTelegramUsersWithFeatureStatuses,
   listCityNotificationSubscriptions,
   listCityOutages,
   listNotificationCenterItems,
@@ -129,6 +134,7 @@ import {
   listPersonalOutageProfiles,
   listSentPersonalNotificationProfileIds,
   markNotificationCenterItemRead,
+  isFeatureEnabledForUser,
   queueCityNotificationEvent,
   recordCityNotificationDelivery,
   recordPasswordFailure,
@@ -141,6 +147,8 @@ import {
   searchCityOutages,
   setChatSession,
   setCityNotificationSubscription,
+  setGlobalFeatureEnabled,
+  setUserFeatureOverride,
   setPersonalizationFlow,
   upsertTelegramUser,
 } from "./database";
@@ -149,6 +157,8 @@ import { getProvince, listActiveProvinces } from "./provinces";
 import type {
   AuthorizedPersonalProfile,
   Env,
+  FeatureKey,
+  FeatureOverrideMode,
   InlineKeyboardMarkup,
   NotificationCenterItem,
   NotificationCenterPayload,
@@ -164,6 +174,7 @@ import type {
   TelegramUpdate,
   TelegramUser,
   TelegramUserRecord,
+  UserFeatureStatus,
 } from "./types";
 
 const TELEGRAM_MESSAGE_LIMIT = 3500;
@@ -212,6 +223,10 @@ const ADMIN_OPERATION_CONFIRM_PREFIX = "admin_operation_yes:";
 const ADMIN_BULK_ACCEPT_PREFIX = "admin_bulk_accept:";
 const ADMIN_BULK_REJECT_PREFIX = "admin_bulk_reject:";
 const ADMIN_SPECIAL_CALLBACK = "admin_special";
+const ADMIN_FEATURES_CALLBACK = "admin_features";
+const ADMIN_FEATURE_GLOBAL_TOGGLE_PREFIX = "afg:";
+const ADMIN_FEATURE_USER_PREFIX = "afu:";
+const ADMIN_FEATURE_USER_SET_PREFIX = "afus:";
 const ADMIN_SPECIAL_SHOW_PREFIX = "admin_special_show:";
 const ADMIN_SPECIAL_APPROVE_PREFIX = "admin_special_approve:";
 const ADMIN_SPECIAL_REJECT_PREFIX = "admin_special_reject:";
@@ -260,6 +275,104 @@ const PERSONALIZATION_FLOW_REMINDER = "choosing_reminder";
 type DateParts = { year: number; month: number; day: number };
 type TehranNow = DateParts & { minutes: number };
 type OutageDisplayStatus = { label: string; emoji: string };
+
+
+function featureCode(featureKey: FeatureKey): "n" | "p" {
+  return featureKey === "notifications" ? "n" : "p";
+}
+
+function featureKeyFromCode(value: string): FeatureKey | null {
+  if (value === "n") {
+    return "notifications";
+  }
+  if (value === "p") {
+    return "personalization";
+  }
+  return null;
+}
+
+function featureLabel(featureKey: FeatureKey): string {
+  return featureKey === "notifications" ? "اعلان‌ها" : "شخصی‌سازی";
+}
+
+function featureEmoji(featureKey: FeatureKey): string {
+  return featureKey === "notifications" ? "🔔" : "⚡️";
+}
+
+function enabledLabel(enabled: boolean): string {
+  return enabled ? "فعال" : "غیرفعال";
+}
+
+function enabledEmoji(enabled: boolean): string {
+  return enabled ? "✅" : "⛔";
+}
+
+function overrideModeLabel(mode: FeatureOverrideMode): string {
+  if (mode === "enabled") {
+    return "فعال اجباری";
+  }
+  if (mode === "disabled") {
+    return "غیرفعال اجباری";
+  }
+  return "تابع تنظیم سراسری";
+}
+
+function overrideModeCode(
+  mode: FeatureOverrideMode,
+): "i" | "e" | "d" {
+  if (mode === "enabled") {
+    return "e";
+  }
+  if (mode === "disabled") {
+    return "d";
+  }
+  return "i";
+}
+
+function overrideModeFromCode(
+  value: string,
+): FeatureOverrideMode | null {
+  if (value === "i") {
+    return "inherit";
+  }
+  if (value === "e") {
+    return "enabled";
+  }
+  if (value === "d") {
+    return "disabled";
+  }
+  return null;
+}
+
+function userFeatureStatusByKey(
+  statuses: UserFeatureStatus[],
+  featureKey: FeatureKey,
+): UserFeatureStatus {
+  return statuses.find((status) => status.feature_key === featureKey) ?? {
+    feature_key: featureKey,
+    global_enabled: 1,
+    override_mode: "inherit",
+    effective_enabled: true,
+    global_updated_at: "",
+    override_updated_at: null,
+  };
+}
+
+function featureUnavailableText(featureKey: FeatureKey): string {
+  if (featureKey === "personalization") {
+    return [
+      "⛔ <b>قابلیت «خاموشی من» برای این حساب غیرفعال است.</b>",
+      "",
+      "تنظیم‌های ذخیره‌شده حذف نشده‌اند و پس از فعال‌شدن دوباره در دسترس خواهند بود.",
+    ].join("\n");
+  }
+
+  return [
+    "⛔ <b>ارسال اعلان برای این حساب غیرفعال است.</b>",
+    "",
+    "شهرها، قبض‌ها و تنظیم‌های ذخیره‌شده حذف نشده‌اند و پس از فعال‌شدن دوباره، ارسال‌ها از سر گرفته می‌شود.",
+  ].join("\n");
+}
 
 export function escapeHtml(value: string): string {
   return value
@@ -2717,7 +2830,27 @@ export async function notifySpecialOutageChanges(
   let usersNotified = 0;
   let eventsRecorded = 0;
   const errors: string[] = [];
+  const notificationEnabled = new Map<string, boolean>();
+
   for (const change of changes) {
+    let enabled = notificationEnabled.get(
+      change.request.telegram_user_id,
+    );
+    if (enabled === undefined) {
+      enabled = await isFeatureEnabledForUser(
+        env.DB,
+        change.request.telegram_user_id,
+        "notifications",
+      );
+      notificationEnabled.set(
+        change.request.telegram_user_id,
+        enabled,
+      );
+    }
+    if (!enabled) {
+      continue;
+    }
+
     try {
       await sendMessage(
         env,
@@ -2766,6 +2899,15 @@ export async function runScheduledSpecialReminders(
   for (const [telegramUserId, items] of grouped) {
     const first = items[0];
     if (!first) continue;
+
+    const notificationsEnabled = await isFeatureEnabledForUser(
+      env.DB,
+      telegramUserId,
+      "notifications",
+    );
+    if (!notificationsEnabled) {
+      continue;
+    }
 
     const uniqueRequests = new Map<string, (typeof items)[number]["request"]>();
     for (const item of items) {
@@ -2978,9 +3120,10 @@ async function openNotificationCenter(
   chatId: string,
   telegramUserId: string,
 ): Promise<void> {
-  const [subscriptions, items] = await Promise.all([
+  const [subscriptions, items, notificationStatus] = await Promise.all([
     listCityNotificationSubscriptions(env.DB, telegramUserId),
     listNotificationCenterItems(env.DB, telegramUserId, 10),
+    getUserFeatureStatus(env.DB, telegramUserId, "notifications"),
   ]);
   const selectedLabels = subscriptions.map(
     (subscription) =>
@@ -2995,6 +3138,10 @@ async function openNotificationCenter(
       ? `🏙 <b>شهرهای انتخابی:</b> ${escapeHtml(selectedLabels.join("، "))}`
       : "🏙 هنوز شهری برای اعلان انتخاب نشده است.",
     `📬 <b>اعلان‌های خوانده‌نشده:</b> ${toPersianDigits(unreadCount)}`,
+    `${enabledEmoji(notificationStatus.effective_enabled)} <b>وضعیت ارسال برای شما:</b> ${enabledLabel(notificationStatus.effective_enabled)}`,
+    notificationStatus.effective_enabled
+      ? ""
+      : "انتخاب شهرها حفظ می‌شود، اما تا زمان فعال‌شدن دوباره پیامی ارسال نخواهد شد.",
     "",
     "وقتی برای شهرهای انتخابی تغییر تازه‌ای ثبت شود، خلاصه همه شهرها در یک پیام ارسال می‌شود.",
   ].join("\n");
@@ -3292,10 +3439,19 @@ async function handleNotificationCenterCallback(
     cityKey,
     !isSelected,
   );
+  const notificationStatus = await getUserFeatureStatus(
+    env.DB,
+    telegramUserId,
+    "notifications",
+  );
   await answerCallbackQuery(
     env,
     callbackQuery.id,
-    isSelected ? "اعلان شهر غیرفعال شد." : "اعلان شهر فعال شد.",
+    isSelected
+      ? "شهر از فهرست اعلان حذف شد."
+      : notificationStatus.effective_enabled
+        ? "اعلان شهر فعال شد."
+        : "شهر ذخیره شد؛ ارسال اعلان فعلاً غیرفعال است.",
   );
   await openNotificationProvinceCities(
     env,
@@ -3505,6 +3661,30 @@ async function beginPersonalizationSetup(
   );
 }
 
+async function ensurePersonalizationFeatureEnabled(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+): Promise<boolean> {
+  const enabled = await isFeatureEnabledForUser(
+    env.DB,
+    telegramUserId,
+    "personalization",
+  );
+  if (enabled) {
+    return true;
+  }
+
+  await clearPersonalizationFlow(env.DB, telegramUserId);
+  await sendMessage(
+    env,
+    chatId,
+    featureUnavailableText("personalization"),
+    mainMenuFor(env, telegramUserId),
+  );
+  return false;
+}
+
 async function ensureAuthorizedUser(
   env: Env,
   chatId: string,
@@ -3565,6 +3745,16 @@ async function openPersonalOutage(
     );
     return;
   }
+  const personalizationEnabled =
+    await ensurePersonalizationFeatureEnabled(
+      env,
+      chatId,
+      telegramUserId,
+    );
+  if (!personalizationEnabled) {
+    return;
+  }
+
   const authorized = await ensureAuthorizedUser(env, chatId, telegramUserId);
   if (!authorized) {
     return;
@@ -3630,6 +3820,241 @@ function parseAdminSourceIds(text: string): {
   return { ids, duplicates: [...new Set(duplicates)], invalid };
 }
 
+
+function auditFeatureValueLabel(value: string): string {
+  if (value === "enabled") {
+    return "فعال";
+  }
+  if (value === "disabled") {
+    return "غیرفعال";
+  }
+  if (value === "inherit") {
+    return "تابع سراسری";
+  }
+  return value || "نامشخص";
+}
+
+async function openAdminFeatureControls(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+): Promise<void> {
+  if (!isAdmin(env, telegramUserId)) {
+    await sendMessage(env, chatId, "دسترسی مدیریت برای این حساب فعال نیست.");
+    return;
+  }
+
+  const [controls, audits] = await Promise.all([
+    listFeatureControlStatuses(env.DB),
+    listFeatureControlAudit(env.DB, 8),
+  ]);
+  const controlByKey = new Map(
+    controls.map((control) => [control.feature_key, control] as const),
+  );
+
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = [];
+  for (const featureKey of [
+    "notifications",
+    "personalization",
+  ] as FeatureKey[]) {
+    const control = controlByKey.get(featureKey);
+    const enabled = (control?.global_enabled ?? 1) === 1;
+    rows.push([
+      {
+        text: `${featureEmoji(featureKey)} ${featureLabel(featureKey)}: ${enabledEmoji(enabled)} ${enabledLabel(enabled)}`,
+        callback_data: `${ADMIN_FEATURE_GLOBAL_TOGGLE_PREFIX}${featureCode(featureKey)}`,
+      },
+    ]);
+  }
+  rows.push([
+    {
+      text: "👥 تنظیمات کاربران",
+      callback_data: ADMIN_REFRESH_CALLBACK,
+    },
+  ]);
+  rows.push([
+    {
+      text: "🔄 تازه‌سازی",
+      callback_data: ADMIN_FEATURES_CALLBACK,
+    },
+  ]);
+  rows.push([{ text: "⬅️ پنل مدیریت", callback_data: ADMIN_HOME_CALLBACK }]);
+  rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+
+  const auditLines =
+    audits.length === 0
+      ? ["هنوز تغییری ثبت نشده است."]
+      : audits.map((audit) => {
+          const scope =
+            audit.action_scope === "global"
+              ? "سراسری"
+              : `کاربر ${escapeHtml(
+                  audit.target_telegram_user_id ?? "نامشخص",
+                )}`;
+          return [
+            `• ${featureEmoji(audit.feature_key)} ${escapeHtml(scope)}`,
+            `${escapeHtml(auditFeatureValueLabel(audit.previous_value))} → ${escapeHtml(auditFeatureValueLabel(audit.new_value))}`,
+            `— ${escapeHtml(formatTehranDateTime(audit.created_at))}`,
+          ].join(" ");
+        });
+
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "⚙️ <b>تنظیم قابلیت‌ها</b>",
+      "",
+      "تنظیم سراسری، حالت پیش‌فرض همه کاربران است. گزینه فردی می‌تواند آن را برای یک حساب بازنویسی کند.",
+      "",
+      ...(["notifications", "personalization"] as FeatureKey[]).map(
+        (featureKey) => {
+          const control = controlByKey.get(featureKey);
+          const enabled = (control?.global_enabled ?? 1) === 1;
+          return `${featureEmoji(featureKey)} <b>${featureLabel(featureKey)}:</b> ${enabledEmoji(enabled)} ${enabledLabel(enabled)}`;
+        },
+      ),
+      "",
+      "خاموش‌کردن اعلان‌ها، انتخاب شهرها، قبض‌ها و تنظیم‌های کاربران را حذف نمی‌کند.",
+      "خاموش‌کردن شخصی‌سازی نیز پروفایل‌های «خاموشی من» را نگه می‌دارد.",
+      "",
+      "<b>آخرین تغییرات ثبت‌شده:</b>",
+      ...auditLines,
+    ].join("\n"),
+    { inline_keyboard: rows },
+  );
+}
+
+function userOverrideButtons(
+  telegramUserId: string,
+  featureKey: FeatureKey,
+  status: UserFeatureStatus,
+): InlineKeyboardMarkup["inline_keyboard"][number] {
+  const code = featureCode(featureKey);
+  const options: Array<{
+    mode: FeatureOverrideMode;
+    label: string;
+  }> = [
+    { mode: "inherit", label: "تابع سراسری" },
+    { mode: "enabled", label: "فعال" },
+    { mode: "disabled", label: "غیرفعال" },
+  ];
+
+  return options.map(({ mode, label }) => ({
+    text: `${status.override_mode === mode ? "✅" : "◻️"} ${label}`,
+    callback_data:
+      `${ADMIN_FEATURE_USER_SET_PREFIX}${telegramUserId}:` +
+      `${code}:${overrideModeCode(mode)}`,
+  }));
+}
+
+async function openAdminUserFeatures(
+  env: Env,
+  chatId: string,
+  adminTelegramUserId: string,
+  targetTelegramUserId: string,
+): Promise<void> {
+  if (!isAdmin(env, adminTelegramUserId)) {
+    await sendMessage(env, chatId, "دسترسی مدیریت برای این حساب فعال نیست.");
+    return;
+  }
+
+  const [user, statuses] = await Promise.all([
+    getTelegramUser(env.DB, targetTelegramUserId),
+    getUserFeatureStatuses(env.DB, targetTelegramUserId),
+  ]);
+  if (!user) {
+    await sendMessage(
+      env,
+      chatId,
+      "این کاربر پیدا نشد.",
+      {
+        inline_keyboard: [
+          [{ text: "⬅️ مدیریت کاربران", callback_data: ADMIN_REFRESH_CALLBACK }],
+          [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+        ],
+      },
+    );
+    return;
+  }
+
+  const notificationStatus = userFeatureStatusByKey(
+    statuses,
+    "notifications",
+  );
+  const personalizationStatus = userFeatureStatusByKey(
+    statuses,
+    "personalization",
+  );
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = [
+    [
+      {
+        text: "🔔 اعلان‌ها",
+        callback_data: `${ADMIN_FEATURE_USER_PREFIX}${targetTelegramUserId}`,
+      },
+    ],
+    userOverrideButtons(
+      targetTelegramUserId,
+      "notifications",
+      notificationStatus,
+    ),
+    [
+      {
+        text: "⚡️ شخصی‌سازی",
+        callback_data: `${ADMIN_FEATURE_USER_PREFIX}${targetTelegramUserId}`,
+      },
+    ],
+    userOverrideButtons(
+      targetTelegramUserId,
+      "personalization",
+      personalizationStatus,
+    ),
+  ];
+
+  if (user.is_authorized === 1) {
+    rows.push([
+      {
+        text: "🚫 لغو دسترسی «خاموشی من»",
+        callback_data: `${ADMIN_REVOKE_PREFIX}${targetTelegramUserId}`,
+      },
+    ]);
+  }
+  rows.push([
+    { text: "⬅️ مدیریت کاربران", callback_data: ADMIN_REFRESH_CALLBACK },
+  ]);
+  rows.push([
+    { text: "⚙️ تنظیم سراسری", callback_data: ADMIN_FEATURES_CALLBACK },
+  ]);
+  rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+
+  const name = adminUserDisplay(user);
+  const username = user.username ? `@${user.username}` : "ثبت نشده";
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "👤 <b>تنظیم قابلیت‌های کاربر</b>",
+      "",
+      `👤 <b>نام:</b> ${escapeHtml(name)}`,
+      `🔗 <b>نام کاربری:</b> ${escapeHtml(username)}`,
+      `🆔 <b>Telegram ID:</b> <code>${escapeHtml(user.telegram_user_id)}</code>`,
+      `🔐 <b>دسترسی خاموشی من:</b> ${user.is_authorized === 1 ? "مجاز" : "غیرمجاز"}`,
+      "",
+      `${featureEmoji("notifications")} <b>اعلان‌ها</b>`,
+      `• سراسری: ${enabledLabel(notificationStatus.global_enabled === 1)}`,
+      `• تنظیم فردی: ${overrideModeLabel(notificationStatus.override_mode)}`,
+      `• وضعیت مؤثر: ${enabledEmoji(notificationStatus.effective_enabled)} ${enabledLabel(notificationStatus.effective_enabled)}`,
+      "",
+      `${featureEmoji("personalization")} <b>شخصی‌سازی</b>`,
+      `• سراسری: ${enabledLabel(personalizationStatus.global_enabled === 1)}`,
+      `• تنظیم فردی: ${overrideModeLabel(personalizationStatus.override_mode)}`,
+      `• وضعیت مؤثر: ${enabledEmoji(personalizationStatus.effective_enabled)} ${enabledLabel(personalizationStatus.effective_enabled)}`,
+      "",
+      "تغییر وضعیت، داده‌های ذخیره‌شده کاربر را حذف نمی‌کند.",
+    ].join("\n"),
+    { inline_keyboard: rows },
+  );
+}
+
 async function openAdminHome(
   env: Env,
   chatId: string,
@@ -3657,26 +4082,41 @@ async function openAdminUsers(
     await sendMessage(env, chatId, "دسترسی مدیریت برای این حساب فعال نیست.");
     return;
   }
-  const users = await listAuthorizedTelegramUsers(env.DB, 50);
+
+  const users = await listTelegramUsersWithFeatureStatuses(env.DB, 50);
   const keyboard: InlineKeyboardMarkup = {
     inline_keyboard: [
       ...users.map((user) => [
         {
-          text: `🚫 ${adminUserDisplay(user).slice(0, 28)} | ${user.telegram_user_id}`,
-          callback_data: `${ADMIN_REVOKE_PREFIX}${user.telegram_user_id}`,
+          text: [
+            user.is_authorized === 1 ? "🟢" : "⚪️",
+            adminUserDisplay(user).slice(0, 20),
+            `🔔${user.notifications_effective === 1 ? "✅" : "⛔"}`,
+            `⚡${user.personalization_effective === 1 ? "✅" : "⛔"}`,
+          ].join(" "),
+          callback_data: `${ADMIN_FEATURE_USER_PREFIX}${user.telegram_user_id}`,
         },
       ]),
+      [{ text: "⚙️ تنظیم سراسری قابلیت‌ها", callback_data: ADMIN_FEATURES_CALLBACK }],
       [{ text: "🔄 تازه‌سازی", callback_data: ADMIN_REFRESH_CALLBACK }],
       [{ text: "⬅️ پنل مدیریت", callback_data: ADMIN_HOME_CALLBACK }],
       [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
     ],
   };
+
   await sendMessage(
     env,
     chatId,
     users.length > 0
-      ? `👥 <b>مدیریت کاربران</b>\n\nبرای لغو دسترسی، روی کاربر بزنید. قبل از لغو، تأیید جداگانه گرفته می‌شود. ${toPersianDigits(users.length)} کاربر مجاز نمایش داده شده است.`
-      : "👥 <b>مدیریت کاربران</b>\n\nکاربر مجازی وجود ندارد.",
+      ? [
+          "👥 <b>مدیریت کاربران</b>",
+          "",
+          "برای مشاهده وضعیت مؤثر اعلان‌ها و شخصی‌سازی، روی کاربر بزنید.",
+          "🟢 یعنی دسترسی رمز «خاموشی من» دارد و ⚪️ یعنی این دسترسی را ندارد.",
+          "",
+          `${toPersianDigits(users.length)} کاربر اخیر نمایش داده شده است.`,
+        ].join("\n")
+      : "👥 <b>مدیریت کاربران</b>\n\nهنوز کاربری ثبت نشده است.",
     keyboard,
   );
 }
@@ -4048,6 +4488,7 @@ async function openAdminSystemStatus(
       [{ text: "👥 مدیریت کاربران", callback_data: ADMIN_REFRESH_CALLBACK }],
       [{ text: "🏙 مدیریت شهرها", callback_data: ADMIN_CITIES_CALLBACK }],
       [{ text: "🧾 درخواست‌های قبض من", callback_data: ADMIN_SPECIAL_CALLBACK }],
+      [{ text: "⚙️ تنظیم قابلیت‌ها", callback_data: ADMIN_FEATURES_CALLBACK }],
       [{ text: "⬅️ پنل مدیریت", callback_data: ADMIN_HOME_CALLBACK }],
       [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
     ],
@@ -4095,6 +4536,19 @@ async function handlePersonalizationFlow(
 ): Promise<boolean> {
   const chatId = String(message.chat.id);
   const telegramUserId = String(telegramUser.id);
+
+  if (flow.state !== PERSONALIZATION_FLOW_PASSWORD) {
+    const personalizationEnabled =
+      await ensurePersonalizationFeatureEnabled(
+        env,
+        chatId,
+        telegramUserId,
+      );
+    if (!personalizationEnabled) {
+      return true;
+    }
+  }
+
   if (text === CANCEL_BUTTON) {
     await clearPersonalizationFlow(env.DB, telegramUserId);
     await sendMessage(env, chatId, "عملیات لغو شد.", mainMenuFor(env, telegramUserId));
@@ -4118,8 +4572,27 @@ async function handlePersonalizationFlow(
     if (expectedPassword && secureTextEquals(text, expectedPassword)) {
       await authorizeTelegramUser(env.DB, telegramUserId);
       await clearPersonalizationFlow(env.DB, telegramUserId);
-      await sendMessage(env, chatId, "دسترسی «خاموشی من» فعال شد.");
-      await showPersonalDashboard(env, chatId, telegramUserId);
+      const personalizationEnabled =
+        await isFeatureEnabledForUser(
+          env.DB,
+          telegramUserId,
+          "personalization",
+        );
+      if (personalizationEnabled) {
+        await sendMessage(env, chatId, "دسترسی «خاموشی من» فعال شد.");
+        await showPersonalDashboard(env, chatId, telegramUserId);
+      } else {
+        await sendMessage(
+          env,
+          chatId,
+          [
+            "✅ دسترسی حساب تأیید شد.",
+            "",
+            "شخصی‌سازی فعلاً برای این حساب غیرفعال است. برای ادامه، گزینه موردنظر را دوباره از منوی اصلی انتخاب کنید.",
+          ].join("\n"),
+          mainMenuFor(env, telegramUserId),
+        );
+      }
       return true;
     }
     const failure = await recordPasswordFailure(env.DB, telegramUserId);
@@ -4514,6 +4987,10 @@ async function handleCallbackQuery(
     data === ADMIN_DISCOVER_PENDING_CALLBACK ||
     data === ADMIN_DISCOVER_ALL_CALLBACK ||
     data === ADMIN_SPECIAL_CALLBACK ||
+    data === ADMIN_FEATURES_CALLBACK ||
+    data.startsWith(ADMIN_FEATURE_GLOBAL_TOGGLE_PREFIX) ||
+    data.startsWith(ADMIN_FEATURE_USER_SET_PREFIX) ||
+    data.startsWith(ADMIN_FEATURE_USER_PREFIX) ||
     data.startsWith(ADMIN_OPERATION_CONFIRM_PREFIX) ||
     data.startsWith(ADMIN_BULK_ACCEPT_PREFIX) ||
     data.startsWith(ADMIN_BULK_REJECT_PREFIX) ||
@@ -4574,6 +5051,116 @@ async function handleCallbackQuery(
     if (data === ADMIN_REFRESH_CALLBACK) {
       await answerCallbackQuery(env, callbackQuery.id, "فهرست به‌روز شد.");
       await openAdminUsers(env, chatId, telegramUserId);
+      return;
+    }
+    if (data === ADMIN_FEATURES_CALLBACK) {
+      await answerCallbackQuery(env, callbackQuery.id, "تنظیم قابلیت‌ها");
+      await openAdminFeatureControls(env, chatId, telegramUserId);
+      return;
+    }
+    if (data.startsWith(ADMIN_FEATURE_GLOBAL_TOGGLE_PREFIX)) {
+      const code = data.slice(ADMIN_FEATURE_GLOBAL_TOGGLE_PREFIX.length);
+      const featureKey = featureKeyFromCode(code);
+      if (!featureKey) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "شناسه قابلیت نامعتبر است.",
+          true,
+        );
+        return;
+      }
+
+      const controls = await listFeatureControlStatuses(env.DB);
+      const current = controls.find(
+        (control) => control.feature_key === featureKey,
+      );
+      const nextEnabled = (current?.global_enabled ?? 1) !== 1;
+      await setGlobalFeatureEnabled(
+        env.DB,
+        featureKey,
+        nextEnabled,
+        telegramUserId,
+      );
+      await answerCallbackQuery(
+        env,
+        callbackQuery.id,
+        `${featureLabel(featureKey)} ${nextEnabled ? "فعال" : "غیرفعال"} شد.`,
+      );
+      await openAdminFeatureControls(env, chatId, telegramUserId);
+      return;
+    }
+    if (data.startsWith(ADMIN_FEATURE_USER_SET_PREFIX)) {
+      const value = data.slice(ADMIN_FEATURE_USER_SET_PREFIX.length);
+      const parts = value.split(":");
+      const targetTelegramUserId = parts[0] ?? "";
+      const featureKey = featureKeyFromCode(parts[1] ?? "");
+      const overrideMode = overrideModeFromCode(parts[2] ?? "");
+      if (
+        !/^\d{1,30}$/.test(targetTelegramUserId) ||
+        !featureKey ||
+        !overrideMode
+      ) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "تنظیم کاربر نامعتبر است.",
+          true,
+        );
+        return;
+      }
+
+      const target = await getTelegramUser(env.DB, targetTelegramUserId);
+      if (!target) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "کاربر پیدا نشد.",
+          true,
+        );
+        return;
+      }
+
+      await setUserFeatureOverride(
+        env.DB,
+        targetTelegramUserId,
+        featureKey,
+        overrideMode,
+        telegramUserId,
+      );
+      await answerCallbackQuery(
+        env,
+        callbackQuery.id,
+        `${featureLabel(featureKey)}: ${overrideModeLabel(overrideMode)}`,
+      );
+      await openAdminUserFeatures(
+        env,
+        chatId,
+        telegramUserId,
+        targetTelegramUserId,
+      );
+      return;
+    }
+    if (data.startsWith(ADMIN_FEATURE_USER_PREFIX)) {
+      const targetTelegramUserId = data.slice(
+        ADMIN_FEATURE_USER_PREFIX.length,
+      );
+      if (!/^\d{1,30}$/.test(targetTelegramUserId)) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "شناسه کاربر نامعتبر است.",
+          true,
+        );
+        return;
+      }
+      await answerCallbackQuery(env, callbackQuery.id, "تنظیمات کاربر");
+      await openAdminUserFeatures(
+        env,
+        chatId,
+        telegramUserId,
+        targetTelegramUserId,
+      );
       return;
     }
     if (data === ADMIN_CITIES_CALLBACK) {
@@ -5691,6 +6278,22 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
     await answerCallbackQuery(env, callbackQuery.id, "این دکمه قابل استفاده نیست.", true);
     return;
   }
+  const personalizationEnabled =
+    await ensurePersonalizationFeatureEnabled(
+      env,
+      chatId,
+      telegramUserId,
+    );
+  if (!personalizationEnabled) {
+    await answerCallbackQuery(
+      env,
+      callbackQuery.id,
+      "شخصی‌سازی برای این حساب غیرفعال است.",
+      true,
+    );
+    return;
+  }
+
   const authorized = await ensureAuthorizedUser(env, chatId, telegramUserId);
   if (!authorized) {
     await answerCallbackQuery(env, callbackQuery.id);
@@ -5923,6 +6526,12 @@ async function handleTextMessage(
   if (text === ADMIN_SPECIAL_REQUESTS_BUTTON || text === "⭐ درخواست‌های ویژه") {
     if (!telegramUserId) return;
     await openAdminSpecialRequests(env, chatId, telegramUserId);
+    return;
+  }
+
+  if (text === ADMIN_FEATURE_CONTROLS_BUTTON) {
+    if (!telegramUserId) return;
+    await openAdminFeatureControls(env, chatId, telegramUserId);
     return;
   }
 

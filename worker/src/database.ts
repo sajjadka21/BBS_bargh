@@ -1,11 +1,16 @@
 import { normalizePersianText } from "./persian";
 import type {
   AdminSystemStats,
+  AdminUserFeatureRecord,
   AuthorizedPersonalProfile,
   ChatSession,
   CityNotificationSubscription,
   CitySyncStatus,
   D1Database,
+  FeatureControlAuditRecord,
+  FeatureControlStatus,
+  FeatureKey,
+  FeatureOverrideMode,
   NormalizedOutage,
   NormalizedOutageObservation,
   NotificationBatch,
@@ -20,6 +25,7 @@ import type {
   PersonalMatchMode,
   TelegramUser,
   TelegramUserRecord,
+  UserFeatureStatus,
 } from "./types";
 
 interface NotificationBatchRecord {
@@ -720,8 +726,20 @@ export async function listPendingCityNotificationEvents(
         "LEFT JOIN city_notification_deliveries d " +
         "ON d.telegram_user_id = s.telegram_user_id " +
         "AND d.event_key = e.event_key " +
+        "LEFT JOIN feature_controls nc " +
+        "ON nc.feature_key = 'notifications' " +
+        "LEFT JOIN user_feature_overrides no " +
+        "ON no.telegram_user_id = s.telegram_user_id " +
+        "AND no.feature_key = 'notifications' " +
         "WHERE d.event_key IS NULL " +
+        "AND CASE COALESCE(no.override_mode, 'inherit') " +
+        "WHEN 'enabled' THEN 1 WHEN 'disabled' THEN 0 " +
+        "ELSE COALESCE(nc.global_enabled, 1) END = 1 " +
         "AND julianday(e.created_at) >= julianday(s.created_at) " +
+        "AND e.created_at >= CASE COALESCE(no.override_mode, 'inherit') " +
+        "WHEN 'enabled' THEN COALESCE(no.updated_at, s.created_at) " +
+        "ELSE MAX(COALESCE(no.updated_at, s.created_at), " +
+        "COALESCE(nc.updated_at, s.created_at)) END " +
         "AND julianday(e.created_at) >= julianday('now', '-14 days') " +
         "ORDER BY s.telegram_user_id, e.created_at, e.event_key LIMIT ?",
     )
@@ -1187,6 +1205,279 @@ export async function deletePersonalOutageProfile(
   return (result.meta.changes ?? 0) > 0;
 }
 
+
+function effectiveFeatureEnabled(
+  globalEnabled: number,
+  overrideMode: FeatureOverrideMode,
+): boolean {
+  if (overrideMode === "enabled") {
+    return true;
+  }
+  if (overrideMode === "disabled") {
+    return false;
+  }
+  return globalEnabled === 1;
+}
+
+export async function getFeatureControlStatus(
+  db: D1Database,
+  featureKey: FeatureKey,
+): Promise<FeatureControlStatus> {
+  const record = await db
+    .prepare(
+      "SELECT feature_key, global_enabled, updated_by, updated_at " +
+        "FROM feature_controls WHERE feature_key = ?",
+    )
+    .bind(featureKey)
+    .first<FeatureControlStatus>();
+
+  return record ?? {
+    feature_key: featureKey,
+    global_enabled: 1,
+    updated_by: "",
+    updated_at: "",
+  };
+}
+
+export async function listFeatureControlStatuses(
+  db: D1Database,
+): Promise<FeatureControlStatus[]> {
+  const result = await db
+    .prepare(
+      "SELECT feature_key, global_enabled, updated_by, updated_at " +
+        "FROM feature_controls " +
+        "WHERE feature_key IN ('notifications', 'personalization') " +
+        "ORDER BY feature_key",
+    )
+    .all<FeatureControlStatus>();
+
+  const byKey = new Map(
+    result.results.map((row) => [row.feature_key, row] as const),
+  );
+
+  return (["notifications", "personalization"] as FeatureKey[]).map(
+    (featureKey) =>
+      byKey.get(featureKey) ?? {
+        feature_key: featureKey,
+        global_enabled: 1,
+        updated_by: "",
+        updated_at: "",
+      },
+  );
+}
+
+export async function getUserFeatureStatus(
+  db: D1Database,
+  telegramUserId: string,
+  featureKey: FeatureKey,
+): Promise<UserFeatureStatus> {
+  const [control, override] = await Promise.all([
+    getFeatureControlStatus(db, featureKey),
+    db
+      .prepare(
+        "SELECT override_mode, updated_at FROM user_feature_overrides " +
+          "WHERE telegram_user_id = ? AND feature_key = ?",
+      )
+      .bind(telegramUserId, featureKey)
+      .first<{
+        override_mode: FeatureOverrideMode;
+        updated_at: string;
+      }>(),
+  ]);
+
+  const overrideMode = override?.override_mode ?? "inherit";
+  return {
+    feature_key: featureKey,
+    global_enabled: control.global_enabled,
+    override_mode: overrideMode,
+    effective_enabled: effectiveFeatureEnabled(
+      control.global_enabled,
+      overrideMode,
+    ),
+    global_updated_at: control.updated_at,
+    override_updated_at: override?.updated_at ?? null,
+  };
+}
+
+export async function getUserFeatureStatuses(
+  db: D1Database,
+  telegramUserId: string,
+): Promise<UserFeatureStatus[]> {
+  return Promise.all(
+    (["notifications", "personalization"] as FeatureKey[]).map(
+      (featureKey) => getUserFeatureStatus(db, telegramUserId, featureKey),
+    ),
+  );
+}
+
+export async function isFeatureEnabledForUser(
+  db: D1Database,
+  telegramUserId: string,
+  featureKey: FeatureKey,
+): Promise<boolean> {
+  return (await getUserFeatureStatus(db, telegramUserId, featureKey))
+    .effective_enabled;
+}
+
+export async function setGlobalFeatureEnabled(
+  db: D1Database,
+  featureKey: FeatureKey,
+  enabled: boolean,
+  adminTelegramUserId: string,
+): Promise<boolean> {
+  const current = await getFeatureControlStatus(db, featureKey);
+  const nextValue = enabled ? 1 : 0;
+
+  if (current.global_enabled === nextValue) {
+    return false;
+  }
+
+  const now = new Date().toISOString();
+  const auditId = crypto.randomUUID().replaceAll("-", "");
+
+  await db.batch([
+    db
+      .prepare(
+        "INSERT INTO feature_controls " +
+          "(feature_key, global_enabled, updated_by, updated_at) " +
+          "VALUES (?, ?, ?, ?) " +
+          "ON CONFLICT(feature_key) DO UPDATE SET " +
+          "global_enabled = excluded.global_enabled, " +
+          "updated_by = excluded.updated_by, " +
+          "updated_at = excluded.updated_at",
+      )
+      .bind(featureKey, nextValue, adminTelegramUserId, now),
+    db
+      .prepare(
+        "INSERT INTO admin_feature_control_audit " +
+          "(id, admin_telegram_user_id, action_scope, " +
+          "target_telegram_user_id, feature_key, previous_value, " +
+          "new_value, created_at) VALUES (?, ?, 'global', NULL, ?, ?, ?, ?)",
+      )
+      .bind(
+        auditId,
+        adminTelegramUserId,
+        featureKey,
+        current.global_enabled === 1 ? "enabled" : "disabled",
+        enabled ? "enabled" : "disabled",
+        now,
+      ),
+  ]);
+
+  return true;
+}
+
+export async function setUserFeatureOverride(
+  db: D1Database,
+  telegramUserId: string,
+  featureKey: FeatureKey,
+  overrideMode: FeatureOverrideMode,
+  adminTelegramUserId: string,
+): Promise<boolean> {
+  const current = await getUserFeatureStatus(
+    db,
+    telegramUserId,
+    featureKey,
+  );
+
+  if (current.override_mode === overrideMode) {
+    return false;
+  }
+
+  const now = new Date().toISOString();
+  const auditId = crypto.randomUUID().replaceAll("-", "");
+
+  await db.batch([
+    db
+      .prepare(
+        "INSERT INTO user_feature_overrides " +
+          "(telegram_user_id, feature_key, override_mode, updated_by, updated_at) " +
+          "VALUES (?, ?, ?, ?, ?) " +
+          "ON CONFLICT(telegram_user_id, feature_key) DO UPDATE SET " +
+          "override_mode = excluded.override_mode, " +
+          "updated_by = excluded.updated_by, " +
+          "updated_at = excluded.updated_at",
+      )
+      .bind(
+        telegramUserId,
+        featureKey,
+        overrideMode,
+        adminTelegramUserId,
+        now,
+      ),
+    db
+      .prepare(
+        "INSERT INTO admin_feature_control_audit " +
+          "(id, admin_telegram_user_id, action_scope, " +
+          "target_telegram_user_id, feature_key, previous_value, " +
+          "new_value, created_at) VALUES (?, ?, 'user', ?, ?, ?, ?, ?)",
+      )
+      .bind(
+        auditId,
+        adminTelegramUserId,
+        telegramUserId,
+        featureKey,
+        current.override_mode,
+        overrideMode,
+        now,
+      ),
+  ]);
+
+  return true;
+}
+
+export async function listFeatureControlAudit(
+  db: D1Database,
+  limit = 10,
+): Promise<FeatureControlAuditRecord[]> {
+  const result = await db
+    .prepare(
+      "SELECT id, admin_telegram_user_id, action_scope, " +
+        "target_telegram_user_id, feature_key, previous_value, " +
+        "new_value, created_at FROM admin_feature_control_audit " +
+        "ORDER BY created_at DESC LIMIT ?",
+    )
+    .bind(Math.max(1, Math.min(50, limit)))
+    .all<FeatureControlAuditRecord>();
+
+  return result.results;
+}
+
+export async function listTelegramUsersWithFeatureStatuses(
+  db: D1Database,
+  limit = 50,
+): Promise<AdminUserFeatureRecord[]> {
+  const result = await db
+    .prepare(
+      "SELECT u.telegram_user_id, u.chat_id, u.username, u.first_name, " +
+        "u.last_name, u.is_authorized, u.authorized_at, u.revoked_at, " +
+        "u.last_seen_at, u.failed_password_attempts, " +
+        "u.password_window_started_at, u.locked_until, " +
+        "COALESCE(no.override_mode, 'inherit') AS notifications_override, " +
+        "COALESCE(po.override_mode, 'inherit') AS personalization_override, " +
+        "CASE COALESCE(no.override_mode, 'inherit') " +
+        "WHEN 'enabled' THEN 1 WHEN 'disabled' THEN 0 " +
+        "ELSE COALESCE(nc.global_enabled, 1) END AS notifications_effective, " +
+        "CASE COALESCE(po.override_mode, 'inherit') " +
+        "WHEN 'enabled' THEN 1 WHEN 'disabled' THEN 0 " +
+        "ELSE COALESCE(pc.global_enabled, 1) END AS personalization_effective " +
+        "FROM telegram_users u " +
+        "LEFT JOIN feature_controls nc ON nc.feature_key = 'notifications' " +
+        "LEFT JOIN feature_controls pc ON pc.feature_key = 'personalization' " +
+        "LEFT JOIN user_feature_overrides no " +
+        "ON no.telegram_user_id = u.telegram_user_id " +
+        "AND no.feature_key = 'notifications' " +
+        "LEFT JOIN user_feature_overrides po " +
+        "ON po.telegram_user_id = u.telegram_user_id " +
+        "AND po.feature_key = 'personalization' " +
+        "ORDER BY u.last_seen_at DESC LIMIT ?",
+    )
+    .bind(Math.max(1, Math.min(200, limit)))
+    .all<AdminUserFeatureRecord>();
+
+  return result.results;
+}
+
 export async function listAuthorizedTelegramUsers(
   db: D1Database,
   limit = 50,
@@ -1215,7 +1506,21 @@ export async function listAuthorizedPersonalProfilesByCity(
         "u.chat_id, u.username, u.first_name, u.last_name " +
         "FROM personal_outage_profiles p " +
         "JOIN telegram_users u ON u.telegram_user_id = p.telegram_user_id " +
+        "LEFT JOIN feature_controls nc ON nc.feature_key = 'notifications' " +
+        "LEFT JOIN feature_controls pc ON pc.feature_key = 'personalization' " +
+        "LEFT JOIN user_feature_overrides no " +
+        "ON no.telegram_user_id = p.telegram_user_id " +
+        "AND no.feature_key = 'notifications' " +
+        "LEFT JOIN user_feature_overrides po " +
+        "ON po.telegram_user_id = p.telegram_user_id " +
+        "AND po.feature_key = 'personalization' " +
         "WHERE p.city_key = ? AND u.is_authorized = 1 " +
+        "AND CASE COALESCE(no.override_mode, 'inherit') " +
+        "WHEN 'enabled' THEN 1 WHEN 'disabled' THEN 0 " +
+        "ELSE COALESCE(nc.global_enabled, 1) END = 1 " +
+        "AND CASE COALESCE(po.override_mode, 'inherit') " +
+        "WHEN 'enabled' THEN 1 WHEN 'disabled' THEN 0 " +
+        "ELSE COALESCE(pc.global_enabled, 1) END = 1 " +
         "ORDER BY p.telegram_user_id, p.created_at",
     )
     .bind(cityKey)
@@ -1332,7 +1637,21 @@ export async function listAuthorizedPersonalProfilesWithReminders(
         "u.chat_id, u.username, u.first_name, u.last_name " +
         "FROM personal_outage_profiles p " +
         "JOIN telegram_users u ON u.telegram_user_id = p.telegram_user_id " +
+        "LEFT JOIN feature_controls nc ON nc.feature_key = 'notifications' " +
+        "LEFT JOIN feature_controls pc ON pc.feature_key = 'personalization' " +
+        "LEFT JOIN user_feature_overrides no " +
+        "ON no.telegram_user_id = p.telegram_user_id " +
+        "AND no.feature_key = 'notifications' " +
+        "LEFT JOIN user_feature_overrides po " +
+        "ON po.telegram_user_id = p.telegram_user_id " +
+        "AND po.feature_key = 'personalization' " +
         "WHERE u.is_authorized = 1 AND p.reminder_minutes > 0 " +
+        "AND CASE COALESCE(no.override_mode, 'inherit') " +
+        "WHEN 'enabled' THEN 1 WHEN 'disabled' THEN 0 " +
+        "ELSE COALESCE(nc.global_enabled, 1) END = 1 " +
+        "AND CASE COALESCE(po.override_mode, 'inherit') " +
+        "WHEN 'enabled' THEN 1 WHEN 'disabled' THEN 0 " +
+        "ELSE COALESCE(pc.global_enabled, 1) END = 1 " +
         "ORDER BY p.telegram_user_id, p.created_at",
     )
     .all<AuthorizedPersonalProfile>();
