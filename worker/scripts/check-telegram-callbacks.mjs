@@ -44,6 +44,19 @@ const syncSource = fs.readFileSync(
   "utf8",
 );
 
+const databaseSource = fs.readFileSync(
+  path.join(workerRoot, "src", "database.ts"),
+  "utf8",
+);
+const featureControlsMigration = fs.readFileSync(
+  path.join(
+    workerRoot,
+    "migrations",
+    "0017_admin_feature_controls.sql",
+  ),
+  "utf8",
+);
+
 const errors = [];
 
 function requireText(source, value, label) {
@@ -84,6 +97,77 @@ requireOccurrences(
   "NOTIFICATION_CENTER_BUTTON",
   2,
   "notification center button wiring",
+);
+
+requireText(
+  config,
+  'ADMIN_FEATURE_CONTROLS_BUTTON = "⚙️ تنظیم قابلیت‌ها"',
+  "admin feature controls button",
+);
+requireOccurrences(
+  config,
+  "ADMIN_FEATURE_CONTROLS_BUTTON",
+  2,
+  "admin feature controls button wiring",
+);
+
+for (const callback of [
+  "ADMIN_FEATURES_CALLBACK",
+  "ADMIN_FEATURE_GLOBAL_TOGGLE_PREFIX",
+  "ADMIN_FEATURE_USER_PREFIX",
+  "ADMIN_FEATURE_USER_SET_PREFIX",
+]) {
+  requireOccurrences(
+    telegram,
+    callback,
+    3,
+    "admin feature control callback wiring",
+  );
+}
+
+for (const table of [
+  "feature_controls",
+  "user_feature_overrides",
+  "admin_feature_control_audit",
+]) {
+  requireText(
+    featureControlsMigration,
+    table,
+    "feature control migration",
+  );
+}
+
+for (const feature of [
+  '"notifications"',
+  '"personalization"',
+]) {
+  requireText(
+    databaseSource,
+    feature,
+    "feature enforcement",
+  );
+}
+
+requireOccurrences(
+  telegram,
+  "isFeatureEnabledForUser",
+  4,
+  "notification and personalization enforcement",
+);
+requireText(
+  databaseSource,
+  "listTelegramUsersWithFeatureStatuses",
+  "admin user feature status query",
+);
+requireText(
+  databaseSource,
+  "setGlobalFeatureEnabled",
+  "global feature control persistence",
+);
+requireText(
+  databaseSource,
+  "setUserFeatureOverride",
+  "user feature override persistence",
 );
 
 for (const callback of [

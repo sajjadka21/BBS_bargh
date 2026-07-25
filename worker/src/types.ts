@@ -206,6 +206,45 @@ export interface TelegramUserRecord {
   locked_until: string | null;
 }
 
+
+export type FeatureKey = "notifications" | "personalization";
+
+export type FeatureOverrideMode = "inherit" | "enabled" | "disabled";
+
+export interface FeatureControlStatus {
+  feature_key: FeatureKey;
+  global_enabled: number;
+  updated_by: string;
+  updated_at: string;
+}
+
+export interface UserFeatureStatus {
+  feature_key: FeatureKey;
+  global_enabled: number;
+  override_mode: FeatureOverrideMode;
+  effective_enabled: boolean;
+  global_updated_at: string;
+  override_updated_at: string | null;
+}
+
+export interface AdminUserFeatureRecord extends TelegramUserRecord {
+  notifications_override: FeatureOverrideMode;
+  personalization_override: FeatureOverrideMode;
+  notifications_effective: number;
+  personalization_effective: number;
+}
+
+export interface FeatureControlAuditRecord {
+  id: string;
+  admin_telegram_user_id: string;
+  action_scope: "global" | "user";
+  target_telegram_user_id: string | null;
+  feature_key: FeatureKey;
+  previous_value: string;
+  new_value: string;
+  created_at: string;
+}
+
 export interface PersonalizationFlow {
   telegram_user_id: string;
   chat_id: string;
