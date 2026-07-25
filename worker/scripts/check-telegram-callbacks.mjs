@@ -56,6 +56,22 @@ const featureControlsMigration = fs.readFileSync(
   ),
   "utf8",
 );
+const regionsSource = fs.readFileSync(
+  path.join(workerRoot, "src", "regions.ts"),
+  "utf8",
+);
+const regionCatalogMigration = fs.readFileSync(
+  path.join(
+    workerRoot,
+    "migrations",
+    "0018_region_catalog.sql",
+  ),
+  "utf8",
+);
+const specialOutagesSource = fs.readFileSync(
+  path.join(workerRoot, "src", "special-outages.ts"),
+  "utf8",
+);
 
 const errors = [];
 
@@ -109,6 +125,70 @@ requireOccurrences(
   "ADMIN_FEATURE_CONTROLS_BUTTON",
   2,
   "admin feature controls button wiring",
+);
+
+requireText(
+  config,
+  'ADMIN_REGIONS_BUTTON = "🗺 کاتالوگ مناطق"',
+  "admin region catalog button",
+);
+requireOccurrences(
+  config,
+  "ADMIN_REGIONS_BUTTON",
+  2,
+  "admin region catalog button wiring",
+);
+
+for (const callback of [
+  "ADMIN_REGIONS_CALLBACK",
+  "ADMIN_REGION_SHOW_PREFIX",
+  "ADMIN_REGION_APPROVE_PREFIX",
+  "ADMIN_REGION_DISABLE_PREFIX",
+  "ADMIN_REGION_REJECT_PREFIX",
+  "ADMIN_REGION_LINK_PREFIX",
+  "ADMIN_REGION_LINK_CITY_PREFIX",
+  "ADMIN_REGION_ADD_PREFIX",
+  "ADMIN_REGION_ADD_PROVINCE_PREFIX",
+]) {
+  requireOccurrences(
+    telegram,
+    callback,
+    3,
+    "admin region catalog callback wiring",
+  );
+}
+
+for (const table of [
+  "region_catalog",
+  "region_bill_links",
+  "region_outage_observations",
+  "region_catalog_audit",
+]) {
+  requireText(
+    regionCatalogMigration,
+    table,
+    "region catalog migration",
+  );
+}
+
+for (const functionName of [
+  "recordRegionFetchObservation",
+  "listRegionCatalog",
+  "setRegionCatalogStatus",
+  "linkRegionCatalogToCity",
+]) {
+  requireText(
+    regionsSource,
+    functionName,
+    "region catalog implementation",
+  );
+}
+
+requireOccurrences(
+  specialOutagesSource,
+  "recordRegionFetchObservation",
+  3,
+  "region fetch observation wiring",
 );
 
 for (const callback of [

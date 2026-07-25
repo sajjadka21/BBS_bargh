@@ -34,6 +34,9 @@ export interface SpecialLookupRequest {
   last_fetched_at: string | null;
   last_fetch_status: string;
   last_error: string;
+  observed_region_id: string;
+  observed_province: string;
+  observed_county: string;
 }
 
 export interface SpecialBillIdChangeRequest {
@@ -57,7 +60,8 @@ const SPECIAL_REQUEST_COLUMNS =
   "request_id, telegram_user_id, chat_id, province, county, request_label, " +
   "bill_id_ciphertext, bill_id_hash, bill_id_last4, status, admin_note, " +
   "provider_key, created_at, updated_at, decided_at, reminder_minutes, " +
-  "last_fetched_at, last_fetch_status, last_error";
+  "last_fetched_at, last_fetch_status, last_error, observed_region_id, " +
+  "observed_province, observed_county";
 
 const BILL_CHANGE_COLUMNS =
   "change_id, request_id, telegram_user_id, chat_id, old_bill_id_last4, " +
