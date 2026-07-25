@@ -1,12 +1,12 @@
 import type { CityConfig, ReplyKeyboardMarkup } from "./types";
 
 export const FALLBACK_CITIES: CityConfig[] = [
-  { key: "babol", label: "بابل" },
-  { key: "babolsar", label: "بابلسر" },
-  { key: "sari", label: "ساری" },
-  { key: "qaemshahr", label: "قائم‌شهر" },
-  { key: "amol", label: "آمل" },
-  { key: "behshahr", label: "بهشهر" },
+  { key: "babol", label: "بابل", province_key: "mazandaran", province_label: "مازندران" },
+  { key: "babolsar", label: "بابلسر", province_key: "mazandaran", province_label: "مازندران" },
+  { key: "sari", label: "ساری", province_key: "mazandaran", province_label: "مازندران" },
+  { key: "qaemshahr", label: "قائم‌شهر", province_key: "mazandaran", province_label: "مازندران" },
+  { key: "amol", label: "آمل", province_key: "mazandaran", province_label: "مازندران" },
+  { key: "behshahr", label: "بهشهر", province_key: "mazandaran", province_label: "مازندران" },
 ];
 
 let runtimeCities: CityConfig[] = [...FALLBACK_CITIES];
@@ -16,7 +16,16 @@ export function setRuntimeCities(cities: CityConfig[]): void {
   for (const city of cities) {
     const key = city.key.trim();
     const label = city.label.trim();
-    if (key && label) unique.set(key, { key, label });
+    const provinceKey = city.province_key?.trim() || "mazandaran";
+    const provinceLabel = city.province_label?.trim() || "مازندران";
+    if (key && label) {
+      unique.set(key, {
+        key,
+        label,
+        province_key: provinceKey,
+        province_label: provinceLabel,
+      });
+    }
   }
   if (unique.size > 0) {
     runtimeCities = [...unique.values()].sort((a, b) =>
@@ -30,7 +39,7 @@ export function getRuntimeCities(): CityConfig[] {
 }
 
 export const CITIES = runtimeCities;
-export const MAZANDARAN_BUTTON = "🗺 استان مازندران";
+export const PROVINCES_BUTTON = "🗺 استان‌ها";
 export const PERSONAL_OUTAGE_BUTTON = "⚡ خاموشی من";
 export const SPECIAL_LOOKUP_BUTTON = "⭐ استعلام ویژه";
 export const SUPPORT_BUTTON = "💛 حمایت از پروژه";
@@ -45,7 +54,7 @@ export const ADMIN_AUTO_SOURCE_BUTTON = "🔎 کشف خودکار شماره‌�
 export const ADMIN_MANUAL_SOURCE_BUTTON = "⌨️ ورود دستی شماره‌ها";
 export const SEARCH_BUTTON = "🔍 جستجو";
 export const SHOW_ALL_BUTTON = "📋 نمایش همه";
-export const CHANGE_CITY_BUTTON = "🏙 تغییر شهر";
+export const CHANGE_CITY_BUTTON = "🗺 تغییر استان/شهر";
 export const MAIN_MENU_BUTTON = "🏠 منوی اصلی";
 export const PERSONAL_NUMBER_MODE_BUTTON = "🔢 شماره خاموشی";
 export const PERSONAL_ADDRESS_MODE_BUTTON = "📍 کلمه آدرس";
@@ -74,7 +83,7 @@ function citySelectionRows(): ReplyKeyboardMarkup["keyboard"] {
 
 export function mainMenuKeyboard(isAdmin = false): ReplyKeyboardMarkup {
   const keyboard: ReplyKeyboardMarkup["keyboard"] = [
-    [{ text: MAZANDARAN_BUTTON }],
+    [{ text: PROVINCES_BUTTON }],
     [{ text: PERSONAL_OUTAGE_BUTTON }, { text: SPECIAL_LOOKUP_BUTTON }],
     [{ text: SUPPORT_BUTTON }],
   ];

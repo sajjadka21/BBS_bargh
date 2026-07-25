@@ -2,6 +2,8 @@ import { normalizePersianText } from "./persian";
 import type { CityConfig, D1Database } from "./types";
 
 export interface ManagedCity extends CityConfig {
+  province_key: string;
+  province_label: string;
   is_active: number;
   discovery_status: string;
   discovery_requested_at: string | null;
@@ -14,6 +16,7 @@ export interface AdminFlow {
   state: string;
   city_key: string | null;
   city_label: string | null;
+  province_key: string;
   source_ids_json: string;
   mode: string | null;
   updated_at: string;
@@ -23,6 +26,7 @@ export interface CitySourceProposal {
   proposal_id: string;
   city_key: string;
   city_label: string;
+  province_key: string;
   source_ids_json: string;
   status: string;
   error_text: string;
@@ -53,8 +57,11 @@ function cityLabelIdentity(value: string): string {
 
 export async function listManagedCities(db: D1Database): Promise<ManagedCity[]> {
   const cityResult = await db.prepare(
-    "SELECT city_key, city_label, is_active, discovery_status, discovery_requested_at " +
-      "FROM managed_cities ORDER BY city_label"
+    "SELECT m.city_key, m.province_key, p.province_label, m.city_label, " +
+      "m.is_active, m.discovery_status, m.discovery_requested_at " +
+      "FROM managed_cities m JOIN provinces p " +
+      "ON p.province_key = m.province_key " +
+      "ORDER BY p.display_order, p.province_label, m.city_label",
   ).all<Record<string, unknown>>();
   const sourceResult = await db.prepare(
     "SELECT logical_city_key, source_city_id FROM city_sources " +
@@ -71,6 +78,8 @@ export async function listManagedCities(db: D1Database): Promise<ManagedCity[]> 
   return cityResult.results.map((row) => ({
     key: String(row.city_key),
     label: String(row.city_label),
+    province_key: String(row.province_key),
+    province_label: String(row.province_label),
     is_active: Number(row.is_active ?? 0),
     discovery_status: String(row.discovery_status ?? "ready"),
     discovery_requested_at: row.discovery_requested_at
@@ -83,7 +92,12 @@ export async function listManagedCities(db: D1Database): Promise<ManagedCity[]> 
 export async function listActiveCityConfigs(db: D1Database): Promise<CityConfig[]> {
   return (await listManagedCities(db))
     .filter((city) => city.is_active === 1 && city.source_city_ids.length > 0)
-    .map(({ key, label }) => ({ key, label }));
+    .map(({ key, label, province_key, province_label }) => ({
+      key,
+      label,
+      province_key,
+      province_label,
+    }));
 }
 
 export async function getManagedCity(
@@ -96,11 +110,26 @@ export async function getManagedCity(
 export async function findCityByLabel(
   db: D1Database,
   cityLabel: string,
+  provinceKey?: string,
 ): Promise<ManagedCity | null> {
   const identity = cityLabelIdentity(cityLabel);
   return (await listManagedCities(db)).find(
-    (city) => cityLabelIdentity(city.label) === identity,
+    (city) =>
+      (!provinceKey || city.province_key === provinceKey) &&
+      cityLabelIdentity(city.label) === identity,
   ) ?? null;
+}
+
+export async function listActiveCitiesByProvince(
+  db: D1Database,
+  provinceKey: string,
+): Promise<ManagedCity[]> {
+  return (await listManagedCities(db)).filter(
+    (city) =>
+      city.province_key === provinceKey &&
+      city.is_active === 1 &&
+      city.source_city_ids.length > 0,
+  );
 }
 
 export async function findSourceConflicts(
@@ -130,6 +159,7 @@ export async function saveManagedCity(
   cityKey: string,
   cityLabel: string,
   sourceIds: number[],
+  provinceKey = "mazandaran",
 ): Promise<void> {
   const normalized = [...new Set(sourceIds)].sort((a, b) => a - b);
   if (normalized.length === 0) throw new Error("At least one source ID is required.");
@@ -143,12 +173,13 @@ export async function saveManagedCity(
   const statements = [
     db.prepare(
       "INSERT INTO managed_cities " +
-        "(city_key, city_label, is_active, discovery_status, discovery_requested_at, created_at, updated_at) " +
-        "VALUES (?, ?, 1, 'ready', NULL, ?, ?) " +
-        "ON CONFLICT(city_key) DO UPDATE SET city_label = excluded.city_label, " +
-        "is_active = 1, discovery_status = 'ready', discovery_requested_at = NULL, " +
-        "updated_at = excluded.updated_at"
-    ).bind(cityKey, cityLabel, now, now),
+        "(city_key, province_key, city_label, is_active, discovery_status, " +
+        "discovery_requested_at, created_at, updated_at) " +
+        "VALUES (?, ?, ?, 1, 'ready', NULL, ?, ?) " +
+        "ON CONFLICT(city_key) DO UPDATE SET province_key = excluded.province_key, " +
+        "city_label = excluded.city_label, is_active = 1, discovery_status = 'ready', " +
+        "discovery_requested_at = NULL, updated_at = excluded.updated_at"
+    ).bind(cityKey, provinceKey, cityLabel, now, now),
     db.prepare("UPDATE city_sources SET is_active = 0, updated_at = ? WHERE logical_city_key = ?")
       .bind(now, cityKey),
     ...normalized.map((sourceId) =>
@@ -168,16 +199,18 @@ export async function requestCityDiscovery(
   db: D1Database,
   cityKey: string,
   cityLabel: string,
+  provinceKey = "mazandaran",
 ): Promise<void> {
   const now = new Date().toISOString();
   await db.prepare(
     "INSERT INTO managed_cities " +
-      "(city_key, city_label, is_active, discovery_status, discovery_requested_at, created_at, updated_at) " +
-      "VALUES (?, ?, 0, 'requested', ?, ?, ?) " +
-      "ON CONFLICT(city_key) DO UPDATE SET city_label = excluded.city_label, " +
-      "is_active = 0, discovery_status = 'requested', discovery_requested_at = excluded.discovery_requested_at, " +
-      "updated_at = excluded.updated_at"
-  ).bind(cityKey, cityLabel, now, now, now).run();
+      "(city_key, province_key, city_label, is_active, discovery_status, " +
+      "discovery_requested_at, created_at, updated_at) " +
+      "VALUES (?, ?, ?, 0, 'requested', ?, ?, ?) " +
+      "ON CONFLICT(city_key) DO UPDATE SET province_key = excluded.province_key, " +
+      "city_label = excluded.city_label, is_active = 0, discovery_status = 'requested', " +
+      "discovery_requested_at = excluded.discovery_requested_at, updated_at = excluded.updated_at"
+  ).bind(cityKey, provinceKey, cityLabel, now, now, now).run();
 }
 
 export async function deactivateManagedCity(
@@ -200,7 +233,8 @@ export async function getAdminFlow(
   telegramUserId: string,
 ): Promise<AdminFlow | null> {
   return db.prepare(
-    "SELECT telegram_user_id, chat_id, state, city_key, city_label, source_ids_json, mode, updated_at " +
+    "SELECT telegram_user_id, chat_id, state, city_key, city_label, province_key, " +
+      "source_ids_json, mode, updated_at " +
       "FROM admin_flows WHERE telegram_user_id = ?"
   ).bind(telegramUserId).first<AdminFlow>();
 }
@@ -214,20 +248,24 @@ export async function setAdminFlow(
   cityLabel: string | null,
   sourceIds: number[] = [],
   mode: string | null = null,
+  provinceKey = "mazandaran",
 ): Promise<void> {
   await db.prepare(
     "INSERT INTO admin_flows " +
-      "(telegram_user_id, chat_id, state, city_key, city_label, source_ids_json, mode, updated_at) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
+      "(telegram_user_id, chat_id, state, city_key, city_label, province_key, " +
+      "source_ids_json, mode, updated_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
       "ON CONFLICT(telegram_user_id) DO UPDATE SET chat_id = excluded.chat_id, " +
       "state = excluded.state, city_key = excluded.city_key, city_label = excluded.city_label, " +
-      "source_ids_json = excluded.source_ids_json, mode = excluded.mode, updated_at = excluded.updated_at"
+      "province_key = excluded.province_key, source_ids_json = excluded.source_ids_json, " +
+      "mode = excluded.mode, updated_at = excluded.updated_at"
   ).bind(
     telegramUserId,
     chatId,
     state,
     cityKey,
     cityLabel,
+    provinceKey,
     JSON.stringify(sourceIds),
     mode,
     new Date().toISOString(),
@@ -252,15 +290,24 @@ export async function createCitySourceProposal(
   cityLabel: string,
   sourceIds: number[],
   errorText = "",
+  provinceKey = "mazandaran",
 ): Promise<CitySourceProposal> {
   const proposalId = crypto.randomUUID().replaceAll("-", "");
   const createdAt = new Date().toISOString();
   const normalized = [...new Set(sourceIds)].sort((a, b) => a - b);
   await db.prepare(
     "INSERT INTO city_source_proposals " +
-      "(proposal_id, city_key, city_label, source_ids_json, status, error_text, created_at) " +
-      "VALUES (?, ?, ?, ?, 'pending', ?, ?)"
-  ).bind(proposalId, cityKey, cityLabel, JSON.stringify(normalized), errorText, createdAt).run();
+      "(proposal_id, city_key, city_label, province_key, source_ids_json, status, " +
+      "error_text, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)"
+  ).bind(
+    proposalId,
+    cityKey,
+    cityLabel,
+    provinceKey,
+    JSON.stringify(normalized),
+    errorText,
+    createdAt,
+  ).run();
   await db.prepare(
     "UPDATE managed_cities SET discovery_status = ?, updated_at = ? WHERE city_key = ?"
   ).bind(errorText ? "failed" : "proposal_ready", createdAt, cityKey).run();
@@ -268,6 +315,7 @@ export async function createCitySourceProposal(
     proposal_id: proposalId,
     city_key: cityKey,
     city_label: cityLabel,
+    province_key: provinceKey,
     source_ids_json: JSON.stringify(normalized),
     status: "pending",
     error_text: errorText,
@@ -281,8 +329,8 @@ export async function getCitySourceProposal(
   proposalId: string,
 ): Promise<CitySourceProposal | null> {
   return db.prepare(
-    "SELECT proposal_id, city_key, city_label, source_ids_json, status, error_text, created_at, decided_at " +
-      "FROM city_source_proposals WHERE proposal_id = ?"
+    "SELECT proposal_id, city_key, city_label, province_key, source_ids_json, status, " +
+      "error_text, created_at, decided_at FROM city_source_proposals WHERE proposal_id = ?"
   ).bind(proposalId).first<CitySourceProposal>();
 }
 
@@ -295,7 +343,13 @@ export async function acceptCitySourceProposal(
     throw new Error("Proposal is no longer pending.");
   }
   const ids = parseSourceIds(proposal.source_ids_json);
-  await saveManagedCity(db, proposal.city_key, proposal.city_label, ids);
+  await saveManagedCity(
+    db,
+    proposal.city_key,
+    proposal.city_label,
+    ids,
+    proposal.province_key,
+  );
   await db.prepare(
     "UPDATE city_source_proposals SET status = 'accepted', decided_at = ? WHERE proposal_id = ?"
   ).bind(new Date().toISOString(), proposalId).run();
@@ -357,8 +411,11 @@ interface BulkDiscoverySummary {
   errors: Array<{ label: string; detail: string }>;
 }
 
-async function generatedCityKey(label: string): Promise<string> {
-  const normalized = normalizePersianText(label);
+async function generatedCityKey(
+  label: string,
+  provinceKey = "mazandaran",
+): Promise<string> {
+  const normalized = `${provinceKey}:${normalizePersianText(label)}`;
   const digest = await crypto.subtle.digest(
     "SHA-256",
     new TextEncoder().encode(normalized),
@@ -398,7 +455,9 @@ async function analyzeBulkDiscovery(
   const errors: BulkDiscoverySummary["errors"] = [];
   const existing = await listManagedCities(db);
   const existingByLabel = new Map(
-    existing.map((city) => [cityLabelIdentity(city.label), city]),
+    existing
+      .filter((city) => city.province_key === "mazandaran")
+      .map((city) => [cityLabelIdentity(city.label), city]),
   );
   const labelsBySource = new Map<number, Set<string>>();
   for (const item of items) {
@@ -512,9 +571,15 @@ export async function applyBulkDiscoveryBatch(
   const summary = parseBulkDiscoverySummary(batch);
   let applied = 0;
   for (const item of summary.clean) {
-    const existing = await findCityByLabel(db, item.label);
-    const key = existing?.key ?? await generatedCityKey(item.label);
-    await saveManagedCity(db, key, item.label, item.source_city_ids);
+    const existing = await findCityByLabel(db, item.label, "mazandaran");
+    const key = existing?.key ?? await generatedCityKey(item.label, "mazandaran");
+    await saveManagedCity(
+      db,
+      key,
+      item.label,
+      item.source_city_ids,
+      "mazandaran",
+    );
     applied += 1;
   }
   const now = new Date().toISOString();

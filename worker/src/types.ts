@@ -44,6 +44,8 @@ export interface Env {
 export interface CityConfig {
   key: string;
   label: string;
+  province_key?: string;
+  province_label?: string;
 }
 
 export interface OutageInput {

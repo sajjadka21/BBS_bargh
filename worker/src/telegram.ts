@@ -11,7 +11,7 @@ import {
   CANCEL_BUTTON,
   CHANGE_CITY_BUTTON,
   MAIN_MENU_BUTTON,
-  MAZANDARAN_BUTTON,
+  PROVINCES_BUTTON,
   PERSONAL_ADDRESS_MODE_BUTTON,
   PERSONAL_NUMBER_MODE_BUTTON,
   PERSONAL_OUTAGE_BUTTON,
@@ -45,6 +45,7 @@ import {
   getBulkDiscoveryBatch,
   getCitySourceProposal,
   getManagedCity,
+  listActiveCitiesByProvince,
   listManagedCities,
   parseBulkDiscoverySummary,
   rejectBulkDiscoveryBatch,
@@ -125,6 +126,7 @@ import {
   upsertTelegramUser,
 } from "./database";
 import { normalizePersianText, toPersianDigits } from "./persian";
+import { getProvince, listActiveProvinces } from "./provinces";
 import type {
   AuthorizedPersonalProfile,
   Env,
@@ -153,6 +155,9 @@ const PERSONAL_EDIT_PREFIX = "personal_edit:";
 const PERSONAL_DELETE_PREFIX = "personal_delete:";
 const PERSONAL_DELETE_CONFIRM_PREFIX = "personal_delete_yes:";
 const MAIN_MENU_CALLBACK = "go_main";
+const PROVINCE_MENU_CALLBACK = "province_menu";
+const PROVINCE_OPEN_PREFIX = "province_open:";
+const CITY_OPEN_PREFIX = "city_open:";
 const ADMIN_HOME_CALLBACK = "admin_home";
 const ADMIN_REFRESH_CALLBACK = "admin_users";
 const ADMIN_STATUS_CALLBACK = "admin_status";
@@ -163,6 +168,7 @@ const ADMIN_FETCH_ALL_CALLBACK = "admin_fetch_all";
 const ADMIN_FETCH_CITIES_CALLBACK = "admin_fetch_cities";
 const ADMIN_FETCH_SPECIAL_CALLBACK = "admin_fetch_special";
 const ADMIN_CITY_ADD_CALLBACK = "admin_city_add";
+const ADMIN_CITY_PROVINCE_PREFIX = "admin_city_province:";
 const ADMIN_CITY_EDIT_PREFIX = "admin_city_edit:";
 const ADMIN_CITY_DISABLE_PREFIX = "admin_city_disable:";
 const ADMIN_CITY_DISABLE_CONFIRM_PREFIX = "admin_city_disable_yes:";
@@ -2060,6 +2066,85 @@ function mainMenuFor(env: Env, telegramUserId: string | null) {
   return mainMenuKeyboard(isAdmin(env, telegramUserId));
 }
 
+async function openProvinceMenu(
+  env: Env,
+  chatId: string,
+): Promise<void> {
+  const provinces = await listActiveProvinces(env.DB);
+  if (provinces.length === 0) {
+    await sendMessage(env, chatId, "هنوز استان فعالی ثبت نشده است.");
+    return;
+  }
+
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = [];
+  for (let index = 0; index < provinces.length; index += 2) {
+    rows.push(
+      provinces.slice(index, index + 2).map((province) => ({
+        text: `🗺 ${province.label}`,
+        callback_data: `${PROVINCE_OPEN_PREFIX}${province.key}`,
+      })),
+    );
+  }
+  rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+
+  await sendMessage(
+    env,
+    chatId,
+    "🗺 <b>استان را انتخاب کنید:</b>",
+    { inline_keyboard: rows },
+  );
+}
+
+async function openProvinceCities(
+  env: Env,
+  chatId: string,
+  provinceKey: string,
+): Promise<void> {
+  const [province, cities] = await Promise.all([
+    getProvince(env.DB, provinceKey),
+    listActiveCitiesByProvince(env.DB, provinceKey),
+  ]);
+
+  if (!province || province.is_active !== 1) {
+    await sendMessage(env, chatId, "این استان فعال نیست یا پیدا نشد.");
+    return;
+  }
+
+  if (cities.length === 0) {
+    await sendMessage(
+      env,
+      chatId,
+      `هنوز شهر فعالی برای استان <b>${escapeHtml(province.label)}</b> ثبت نشده است.`,
+      {
+        inline_keyboard: [
+          [{ text: "⬅️ استان‌ها", callback_data: PROVINCE_MENU_CALLBACK }],
+          [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+        ],
+      },
+    );
+    return;
+  }
+
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = [];
+  for (let index = 0; index < cities.length; index += 2) {
+    rows.push(
+      cities.slice(index, index + 2).map((city) => ({
+        text: city.label,
+        callback_data: `${CITY_OPEN_PREFIX}${city.key}`,
+      })),
+    );
+  }
+  rows.push([{ text: "⬅️ استان‌ها", callback_data: PROVINCE_MENU_CALLBACK }]);
+  rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+
+  await sendMessage(
+    env,
+    chatId,
+    `🏙 <b>شهرهای استان ${escapeHtml(province.label)}</b>`,
+    { inline_keyboard: rows },
+  );
+}
+
 function profileModeLabel(mode: PersonalMatchMode): string {
   return mode === "outage_number"
     ? "شماره خاموشی (کد ابتدای آدرس)"
@@ -2333,8 +2418,11 @@ function adminUserDisplay(user: TelegramUserRecord): string {
   return name || username || user.telegram_user_id;
 }
 
-async function generateCityKey(label: string): Promise<string> {
-  const normalized = normalizePersianText(label);
+async function generateCityKey(
+  label: string,
+  provinceKey = "mazandaran",
+): Promise<string> {
+  const normalized = `${provinceKey}:${normalizePersianText(label)}`;
   const digest = await crypto.subtle.digest(
     "SHA-256",
     new TextEncoder().encode(normalized),
@@ -2471,7 +2559,7 @@ async function openAdminCities(
   for (const city of cities) {
     rows.push([
       {
-        text: `✏️ ${city.label} (${toPersianDigits(city.source_city_ids.length)})`,
+        text: `✏️ ${city.province_label} / ${city.label} (${toPersianDigits(city.source_city_ids.length)})`,
         callback_data: `${ADMIN_CITY_EDIT_PREFIX}${city.key}`,
       },
       {
@@ -2487,7 +2575,7 @@ async function openAdminCities(
   const details = cities.length === 0
     ? "هنوز شهری ثبت نشده است."
     : cities.map((city) =>
-        `• <b>${escapeHtml(city.label)}</b> — ${cityStatusLabel(city)} — منابع: ${city.source_city_ids.length > 0 ? city.source_city_ids.map(toPersianDigits).join("، ") : "ثبت نشده"}`,
+        `• <b>${escapeHtml(city.province_label)} / ${escapeHtml(city.label)}</b> — ${cityStatusLabel(city)} — منابع: ${city.source_city_ids.length > 0 ? city.source_city_ids.map(toPersianDigits).join("، ") : "ثبت نشده"}`,
       ).join("\n");
   await sendMessage(
     env,
@@ -2509,23 +2597,38 @@ async function beginAdminAddCity(
   chatId: string,
   telegramUserId: string,
 ): Promise<void> {
+  const provinces = await listActiveProvinces(env.DB);
+  if (provinces.length === 0) {
+    await sendMessage(env, chatId, "ابتدا باید یک استان فعال ثبت شود.");
+    return;
+  }
+
   await setAdminFlow(
     env.DB,
     telegramUserId,
     chatId,
-    "awaiting_city_label",
+    "awaiting_province",
     null,
     null,
   );
+
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = [];
+  for (let index = 0; index < provinces.length; index += 2) {
+    rows.push(
+      provinces.slice(index, index + 2).map((province) => ({
+        text: province.label,
+        callback_data: `${ADMIN_CITY_PROVINCE_PREFIX}${province.key}`,
+      })),
+    );
+  }
+  rows.push([{ text: "❌ انصراف", callback_data: ADMIN_CITIES_CALLBACK }]);
+  rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+
   await sendMessage(
     env,
     chatId,
-    "نام شهر را دقیقاً مطابق نام نمایش‌داده‌شده در Maztozi وارد کنید؛ مثلاً «نکا».",
-    {
-      keyboard: [[{ text: CANCEL_BUTTON }, { text: MAIN_MENU_BUTTON }]],
-      resize_keyboard: true,
-      is_persistent: true,
-    },
+    "استان شهر جدید را انتخاب کنید:",
+    { inline_keyboard: rows },
   );
 }
 
@@ -2536,6 +2639,7 @@ async function showAdminCitySaveConfirmation(
 ): Promise<void> {
   const flow = await getAdminFlow(env.DB, telegramUserId);
   if (!flow?.city_key || !flow.city_label) return;
+  const province = await getProvince(env.DB, flow.province_key);
   const ids = adminFlowSourceIds(flow);
   const conflicts = await findSourceConflicts(env.DB, ids, flow.city_key);
   if (conflicts.length > 0) {
@@ -2568,6 +2672,7 @@ async function showAdminCitySaveConfirmation(
     chatId,
     [
       "⚠️ <b>تأیید تغییر حساس</b>",
+      `🗺 <b>استان:</b> ${escapeHtml(province?.label ?? flow.province_key)}`,
       `🏙 <b>شهر:</b> ${escapeHtml(flow.city_label)}`,
       `🔢 <b>شماره‌های منبع:</b> ${ids.map(toPersianDigits).join("، ")}`,
       "",
@@ -2590,13 +2695,21 @@ async function handleAdminTextFlow(
     await sendMessage(env, chatId, "عملیات مدیریت لغو شد.", adminMenuKeyboard());
     return true;
   }
+  if (flow.state === "awaiting_province") {
+    await sendMessage(
+      env,
+      chatId,
+      "استان را از دکمه‌های نمایش‌داده‌شده انتخاب کنید.",
+    );
+    return true;
+  }
   if (flow.state === "awaiting_city_label") {
     const label = normalizePersianText(text);
     if (label.length < 2 || label.length > 50) {
       await sendMessage(env, chatId, "نام شهر باید بین ۲ تا ۵۰ نویسه باشد.");
       return true;
     }
-    const existing = await findCityByLabel(env.DB, label);
+    const existing = await findCityByLabel(env.DB, label, flow.province_key);
     if (existing) {
       await sendMessage(
         env,
@@ -2607,7 +2720,7 @@ async function handleAdminTextFlow(
       await clearAdminFlow(env.DB, telegramUserId);
       return true;
     }
-    const key = await generateCityKey(label);
+    const key = await generateCityKey(label, flow.province_key);
     await setAdminFlow(
       env.DB,
       telegramUserId,
@@ -2615,6 +2728,9 @@ async function handleAdminTextFlow(
       "choosing_source_mode",
       key,
       label,
+      [],
+      null,
+      flow.province_key,
     );
     await sendMessage(
       env,
@@ -2635,6 +2751,7 @@ async function handleAdminTextFlow(
         flow.city_label,
         [],
         "auto",
+        flow.province_key,
       );
       const keyboard: InlineKeyboardMarkup = {
         inline_keyboard: [
@@ -2663,6 +2780,7 @@ async function handleAdminTextFlow(
         flow.city_label,
         [],
         "manual",
+        flow.province_key,
       );
       await sendMessage(
         env,
@@ -2702,6 +2820,7 @@ async function handleAdminTextFlow(
       flow.city_label,
       parsed.ids,
       "manual",
+      flow.province_key,
     );
     if (parsed.duplicates.length > 0) {
       await sendMessage(
@@ -3152,6 +3271,44 @@ async function handleCallbackQuery(
     return;
   }
 
+  if (data === PROVINCE_MENU_CALLBACK) {
+    await answerCallbackQuery(env, callbackQuery.id, "فهرست استان‌ها");
+    await setChatSession(env.DB, chatId, null, false);
+    await openProvinceMenu(env, chatId);
+    return;
+  }
+
+  if (data.startsWith(PROVINCE_OPEN_PREFIX)) {
+    const provinceKey = data.slice(PROVINCE_OPEN_PREFIX.length);
+    await answerCallbackQuery(env, callbackQuery.id, "فهرست شهرها");
+    await setChatSession(env.DB, chatId, null, false);
+    await openProvinceCities(env, chatId, provinceKey);
+    return;
+  }
+
+  if (data.startsWith(CITY_OPEN_PREFIX)) {
+    const cityKey = data.slice(CITY_OPEN_PREFIX.length);
+    const city = cityByKey(cityKey);
+    if (!city) {
+      await answerCallbackQuery(
+        env,
+        callbackQuery.id,
+        "این شهر فعال نیست یا پیدا نشد.",
+        true,
+      );
+      return;
+    }
+    await setChatSession(env.DB, chatId, city.key, false);
+    await answerCallbackQuery(env, callbackQuery.id, city.label);
+    await sendMessage(
+      env,
+      chatId,
+      `برای <b>${escapeHtml(city.label)}</b> چه کاری انجام دهم؟`,
+      cityActionKeyboard(),
+    );
+    return;
+  }
+
   if (data === MAIN_MENU_CALLBACK) {
     if (telegramUserId) {
       await clearAdminFlow(env.DB, telegramUserId);
@@ -3202,6 +3359,7 @@ async function handleCallbackQuery(
     data.startsWith(SUPPORT_TETHER_REJECT_CONFIRM_PREFIX) ||
     data.startsWith(ADMIN_REVOKE_PREFIX) ||
     data.startsWith(ADMIN_REVOKE_CONFIRM_PREFIX) ||
+    data.startsWith(ADMIN_CITY_PROVINCE_PREFIX) ||
     data.startsWith(ADMIN_CITY_EDIT_PREFIX) ||
     data.startsWith(ADMIN_CITY_DISABLE_PREFIX) ||
     data.startsWith(ADMIN_CITY_DISABLE_CONFIRM_PREFIX) ||
@@ -3581,6 +3739,42 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
       await beginAdminAddCity(env, chatId, telegramUserId);
       return;
     }
+    if (data.startsWith(ADMIN_CITY_PROVINCE_PREFIX)) {
+      const provinceKey = data.slice(ADMIN_CITY_PROVINCE_PREFIX.length);
+      const province = await getProvince(env.DB, provinceKey);
+      if (!province || province.is_active !== 1) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "استان فعال پیدا نشد.",
+          true,
+        );
+        return;
+      }
+      await setAdminFlow(
+        env.DB,
+        telegramUserId,
+        chatId,
+        "awaiting_city_label",
+        null,
+        null,
+        [],
+        null,
+        province.key,
+      );
+      await answerCallbackQuery(env, callbackQuery.id, province.label);
+      await sendMessage(
+        env,
+        chatId,
+        `نام شهر جدید در استان <b>${escapeHtml(province.label)}</b> را وارد کنید.`,
+        {
+          keyboard: [[{ text: CANCEL_BUTTON }, { text: MAIN_MENU_BUTTON }]],
+          resize_keyboard: true,
+          is_persistent: true,
+        },
+      );
+      return;
+    }
     if (data.startsWith(ADMIN_REVOKE_CONFIRM_PREFIX)) {
       const targetId = data.slice(ADMIN_REVOKE_CONFIRM_PREFIX.length);
       if (!/^\d+$/.test(targetId)) {
@@ -3631,6 +3825,7 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
         city.label,
         city.source_city_ids,
         "manual",
+        city.province_key,
       );
       await answerCallbackQuery(env, callbackQuery.id, "ویرایش شماره‌ها");
       await sendMessage(
@@ -3703,7 +3898,13 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
         await showAdminCitySaveConfirmation(env, chatId, telegramUserId);
         return;
       }
-      await saveManagedCity(env.DB, flow.city_key, flow.city_label, ids);
+      await saveManagedCity(
+        env.DB,
+        flow.city_key,
+        flow.city_label,
+        ids,
+        flow.province_key,
+      );
       await clearAdminFlow(env.DB, telegramUserId);
       await answerCallbackQuery(env, callbackQuery.id, "شهر ذخیره و فعال شد.");
       await sendMessage(env, chatId, "✅ شهر با موفقیت ذخیره شد.", adminMenuKeyboard());
@@ -3716,7 +3917,12 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
         await answerCallbackQuery(env, callbackQuery.id, "اطلاعات عملیات منقضی شده است.", true);
         return;
       }
-      await requestCityDiscovery(env.DB, flow.city_key, flow.city_label);
+      await requestCityDiscovery(
+        env.DB,
+        flow.city_key,
+        flow.city_label,
+        flow.province_key,
+      );
       await clearAdminFlow(env.DB, telegramUserId);
       await answerCallbackQuery(env, callbackQuery.id, "درخواست کشف ثبت شد.");
       await sendMessage(
@@ -4171,14 +4377,9 @@ async function handleTextMessage(
     return;
   }
 
-  if (text === MAZANDARAN_BUTTON || text === CHANGE_CITY_BUTTON) {
+  if (text === PROVINCES_BUTTON || text === CHANGE_CITY_BUTTON) {
     await setChatSession(env.DB, chatId, null, false);
-    await sendMessage(
-      env,
-      chatId,
-      "یکی از شهرهای استان مازندران را انتخاب کنید:",
-      cityMenuKeyboard(),
-    );
+    await openProvinceMenu(env, chatId);
     return;
   }
 
@@ -4198,7 +4399,8 @@ async function handleTextMessage(
   const selectedCity = cityByKey(session?.selected_city);
   if (text === SHOW_ALL_BUTTON) {
     if (!selectedCity) {
-      await sendMessage(env, chatId, "ابتدا یک شهر را انتخاب کنید.", cityMenuKeyboard());
+      await sendMessage(env, chatId, "ابتدا استان و سپس شهر را انتخاب کنید.");
+      await openProvinceMenu(env, chatId);
       return;
     }
     const rows = await listCityOutages(env.DB, selectedCity.key);
@@ -4224,7 +4426,8 @@ async function handleTextMessage(
 
   if (text === SEARCH_BUTTON) {
     if (!selectedCity) {
-      await sendMessage(env, chatId, "ابتدا یک شهر را انتخاب کنید.", cityMenuKeyboard());
+      await sendMessage(env, chatId, "ابتدا استان و سپس شهر را انتخاب کنید.");
+      await openProvinceMenu(env, chatId);
       return;
     }
     await setChatSession(env.DB, chatId, selectedCity.key, true);
