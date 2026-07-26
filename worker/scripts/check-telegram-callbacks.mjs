@@ -88,12 +88,28 @@ const servicePasswordsSource = fs.readFileSync(
   path.join(workerRoot, "src", "service-passwords.ts"),
   "utf8",
 );
+const typesSource = fs.readFileSync(
+  path.join(workerRoot, "src", "types.ts"),
+  "utf8",
+);
 const servicePasswordsMigration = fs.readFileSync(
   path.join(
     workerRoot,
     "migrations",
     "0020_admin_password_management.sql",
   ),
+  "utf8",
+);
+const providerRegionMigration = fs.readFileSync(
+  path.join(
+    workerRoot,
+    "migrations",
+    "0021_provider_region_truth.sql",
+  ),
+  "utf8",
+);
+const barghemanFetchSource = fs.readFileSync(
+  path.join(repositoryRoot, "bargheman_special_fetch.py"),
   "utf8",
 );
 
@@ -279,6 +295,57 @@ requireOccurrences(
   "recordRegionFetchObservation",
   3,
   "region fetch observation wiring",
+);
+for (const column of [
+  "provider_province",
+  "provider_county",
+  "provider_region",
+  "provider_region_source",
+  "provider_region_evidence",
+  "region_source",
+  "source_region_label",
+  "source_evidence",
+]) {
+  requireText(
+    providerRegionMigration,
+    column,
+    "provider region migration",
+  );
+}
+requireText(
+  regionsSource,
+  "region_source = 'provider_output'",
+  "provider-derived region identity",
+);
+requireText(
+  regionsSource,
+  "listRegionBillDiagnostics",
+  "region fetch diagnostics",
+);
+requireText(
+  specialOutagesSource,
+  "normalizeProviderRegion",
+  "provider region payload normalization",
+);
+requireText(
+  barghemanFetchSource,
+  "provider_region_metadata",
+  "provider region extraction",
+);
+requireText(
+  barghemanFetchSource,
+  '"provider_region": region_metadata',
+  "provider region synchronization payload",
+);
+requireText(
+  telegram,
+  "فیلدهای واقعی خروجی برق‌من",
+  "provider region evidence display",
+);
+requireText(
+  telegram,
+  "این رکورد قدیمی بر پایه انتخاب کاربر است",
+  "legacy region approval guard",
 );
 
 for (const callback of [
@@ -481,6 +548,23 @@ for (const decision of [
     "delta pending decision",
   );
 }
+
+
+requireText(
+  typesSource,
+  "SERVICE_PASSWORD_PEPPER?: string",
+  "service password pepper environment binding",
+);
+requireText(
+  servicePasswordsSource,
+  'name: "HMAC", hash: "SHA-256"',
+  "fast service password hashing",
+);
+requireText(
+  telegram,
+  "servicePasswordPepper(env)",
+  "service password pepper wiring",
+);
 
 if (errors.length > 0) {
   console.error("Telegram callback audit failed:");

@@ -159,6 +159,7 @@ import { getProvince, listActiveProvinces } from "./provinces";
 import {
   getRegionCatalog,
   linkRegionCatalogToCity,
+  listRegionBillDiagnostics,
   listRegionCatalog,
   listRegionCatalogAudit,
   setRegionCatalogStatus,
@@ -1005,11 +1006,23 @@ function specialStatusLabel(status: string): string {
   return status;
 }
 
+function providerRegionSummaryLines(
+  request: SpecialLookupRequest,
+): string[] {
+  const providerCounty = request.provider_county || request.provider_region;
+  if (!request.provider_province && !providerCounty) return [];
+  return [
+    `📡 <b>استان خروجی برق‌من:</b> ${escapeHtml(request.provider_province || "ثبت نشده")}`,
+    `📡 <b>شهر/منطقه خروجی برق‌من:</b> ${escapeHtml(providerCounty || "ثبت نشده")}`,
+  ];
+}
+
 function specialRequestSummary(request: SpecialLookupRequest): string {
   return [
     `🏷 <b>نام:</b> ${escapeHtml(request.request_label)}`,
-    `🗺 <b>استان:</b> ${escapeHtml(request.province)}`,
-    `🏙 <b>شهرستان:</b> ${escapeHtml(request.county)}`,
+    `📝 <b>استان ثبت‌شده توسط کاربر:</b> ${escapeHtml(request.province)}`,
+    `📝 <b>شهرستان ثبت‌شده توسط کاربر:</b> ${escapeHtml(request.county)}`,
+    ...providerRegionSummaryLines(request),
     `🧾 <b>شناسه قبض:</b> <code>${maskBillId(request.bill_id_last4)}</code>`,
     `📌 <b>وضعیت:</b> ${escapeHtml(specialStatusLabel(request.status))}`,
   ].join("\n");
@@ -1021,8 +1034,9 @@ function specialOwnerRequestSummary(
 ): string {
   return [
     `🏷 <b>نام:</b> ${escapeHtml(request.request_label)}`,
-    `🗺 <b>استان:</b> ${escapeHtml(request.province)}`,
-    `🏙 <b>شهرستان:</b> ${escapeHtml(request.county)}`,
+    `📝 <b>استان ثبت‌شده توسط شما:</b> ${escapeHtml(request.province)}`,
+    `📝 <b>شهرستان ثبت‌شده توسط شما:</b> ${escapeHtml(request.county)}`,
+    ...providerRegionSummaryLines(request),
     `🧾 <b>شناسه قبض:</b> <code>${escapeHtml(billId)}</code>`,
     `📌 <b>وضعیت:</b> ${escapeHtml(specialStatusLabel(request.status))}`,
   ].join("\n");
@@ -3783,6 +3797,10 @@ function legacyServicePassword(env: Env): string {
   return env.PERSONALIZATION_PASSWORD?.trim() ?? "";
 }
 
+function servicePasswordPepper(env: Env): string {
+  return env.SERVICE_PASSWORD_PEPPER?.trim() ?? "";
+}
+
 async function ensureProtectedServiceAccess(
   env: Env,
   chatId: string,
@@ -3814,7 +3832,13 @@ async function ensureProtectedServiceAccess(
     );
     return false;
   }
-  if (!servicePasswordConfigured(setting, legacyServicePassword(env))) {
+  if (
+    !servicePasswordConfigured(
+      setting,
+      legacyServicePassword(env),
+      servicePasswordPepper(env),
+    )
+  ) {
     await clearServicePasswordFlow(env.DB, telegramUserId);
     await sendMessage(
       env,
@@ -3912,6 +3936,7 @@ async function handleServicePasswordTextFlow(
     setting,
     text,
     legacyServicePassword(env),
+    servicePasswordPepper(env),
   );
   if (valid) {
     await authorizeServicePassword(env.DB, telegramUserId, setting);
@@ -4200,7 +4225,11 @@ async function openAdminPasswords(
   rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
 
   const statusLines = settings.map((setting) => {
-    const configured = servicePasswordConfigured(setting, legacyPassword);
+    const configured = servicePasswordConfigured(
+    setting,
+    legacyPassword,
+    servicePasswordPepper(env),
+  );
     return [
       `${setting.service_key === "special_lookup" ? "🧾" : "⚡"} <b>${servicePasswordLabel(setting.service_key)}</b>`,
       `• الزام رمز: ${setting.is_enabled === 1 ? "✅ فعال" : "⛔ غیرفعال"}`,
@@ -4246,7 +4275,11 @@ async function openAdminPasswordService(
   }
   const setting = await getServicePasswordSetting(env.DB, serviceKey);
   const legacyPassword = env.PERSONALIZATION_PASSWORD?.trim() ?? "";
-  const configured = servicePasswordConfigured(setting, legacyPassword);
+  const configured = servicePasswordConfigured(
+    setting,
+    legacyPassword,
+    servicePasswordPepper(env),
+  );
   const code = servicePasswordCode(serviceKey);
   const rows: InlineKeyboardMarkup["inline_keyboard"] = [
     [
@@ -4292,6 +4325,17 @@ async function handleAdminPasswordTextFlow(
 ): Promise<boolean> {
   const flow = await getAdminPasswordChangeFlow(env.DB, telegramUserId);
   if (!flow || flow.chat_id !== chatId) return false;
+  const passwordPepper = servicePasswordPepper(env);
+  if (!passwordPepper) {
+    await clearAdminPasswordChangeFlow(env.DB, telegramUserId);
+    await sendMessage(
+      env,
+      chatId,
+      "تنظیم رمز انجام نشد چون کلید امن SERVICE_PASSWORD_PEPPER در Worker ثبت نشده است.",
+      adminMenuKeyboard(),
+    );
+    return true;
+  }
   if (text === CANCEL_BUTTON) {
     await clearAdminPasswordChangeFlow(env.DB, telegramUserId);
     await sendMessage(env, chatId, "تغییر رمز لغو شد.", adminMenuKeyboard());
@@ -4302,7 +4346,12 @@ async function handleAdminPasswordTextFlow(
       await sendMessage(env, chatId, "رمز باید بین ۴ تا ۱۲۸ نویسه باشد.");
       return true;
     }
-    await storeAdminPasswordConfirmation(env.DB, telegramUserId, text);
+    await storeAdminPasswordConfirmation(
+      env.DB,
+      telegramUserId,
+      text,
+      passwordPepper,
+    );
     await sendMessage(
       env,
       chatId,
@@ -4315,7 +4364,7 @@ async function handleAdminPasswordTextFlow(
     );
     return true;
   }
-  const matches = await confirmAdminPasswordMatches(flow, text);
+  const matches = await confirmAdminPasswordMatches(flow, text, passwordPepper);
   if (!matches) {
     await clearAdminPasswordChangeFlow(env.DB, telegramUserId);
     await sendMessage(
@@ -4331,6 +4380,7 @@ async function handleAdminPasswordTextFlow(
     flow.service_key,
     text,
     telegramUserId,
+    passwordPepper,
   );
   await clearAdminPasswordChangeFlow(env.DB, telegramUserId);
   await sendMessage(
@@ -4498,6 +4548,30 @@ function formatRegionDate(value: string | null): string {
   return value ? formatTehranDateTime(value) : "ثبت نشده";
 }
 
+function regionSourceLabel(source: string): string {
+  return source === "provider_output"
+    ? "خروجی مستقیم برق‌من"
+    : "قدیمی؛ بر پایه انتخاب کاربر";
+}
+
+function formatRegionEvidence(value: string): string[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.slice(0, 6).flatMap((item) => {
+      if (!item || typeof item !== "object") return [];
+      const row = item as { key?: unknown; value?: unknown };
+      const key = String(row.key ?? "").trim();
+      const text = String(row.value ?? "").trim();
+      if (!key || !text) return [];
+      return [`• <code>${escapeHtml(key)}</code>: ${escapeHtml(text)}`];
+    });
+  } catch {
+    return [];
+  }
+}
+
 async function openAdminRegions(
   env: Env,
   chatId: string,
@@ -4547,14 +4621,14 @@ async function openAdminRegions(
           `✅ <b>تأییدشده:</b> ${toPersianDigits(approvedCount)}`,
           `📚 <b>کل مناطق:</b> ${toPersianDigits(regions.length)}`,
           "",
-          "مناطق فقط پس از Fetch قبض ثبت می‌شوند و هیچ منطقه‌ای خودکار وارد منوی عمومی شهرها نمی‌شود.",
-          "برای مشاهده آمار، تأیید، اتصال به شهر یا افزودن زیر استان روی منطقه بزنید.",
+          "مناطق جدید فقط از استان و شهر/منطقه موجود در خروجی برق‌من ثبت می‌شوند؛ انتخاب کاربر هویت کاتالوگ را تعیین نمی‌کند.",
+          "برای مشاهده مدرک خروجی، خطای Fetch، تأیید یا اتصال به شهر روی منطقه بزنید.",
         ].join("\n")
       : [
           "🗺 <b>کاتالوگ مناطق قبض</b>",
           "",
-          "هنوز منطقه‌ای از Fetch قبض‌ها مشاهده نشده است.",
-          "پس از اولین Fetch موفق یا ناموفق قبض، استان و شهرستان ثبت می‌شود.",
+          "هنوز منطقه قابل‌اعتمادی از خروجی برق‌من مشاهده نشده است.",
+          "Fetch ناموفق بدون استان و شهر/منطقه در خروجی، کاتالوگ جعلی ایجاد نمی‌کند.",
         ].join("\n"),
     { inline_keyboard: rows },
   );
@@ -4571,9 +4645,10 @@ async function openAdminRegion(
     return;
   }
 
-  const [region, audit] = await Promise.all([
+  const [region, audit, diagnostics] = await Promise.all([
     getRegionCatalog(env.DB, regionId),
     listRegionCatalogAudit(env.DB, regionId, 5),
+    listRegionBillDiagnostics(env.DB, regionId, 5),
   ]);
   if (!region) {
     await sendMessage(
@@ -4594,8 +4669,9 @@ async function openAdminRegion(
     ? await getManagedCity(env.DB, region.linked_city_key)
     : null;
   const rows: InlineKeyboardMarkup["inline_keyboard"] = [];
+  const trustedProviderRegion = region.region_source === "provider_output";
 
-  if (region.status !== "approved") {
+  if (trustedProviderRegion && region.status !== "approved") {
     rows.push([
       {
         text: "✅ تأیید منطقه",
@@ -4603,18 +4679,20 @@ async function openAdminRegion(
       },
     ]);
   }
-  rows.push([
-    {
-      text: "🔗 اتصال به شهر موجود",
-      callback_data: `${ADMIN_REGION_LINK_PREFIX}${region.region_id}`,
-    },
-  ]);
-  rows.push([
-    {
-      text: "➕ افزودن شهر زیر استان",
-      callback_data: `${ADMIN_REGION_ADD_PREFIX}${region.region_id}`,
-    },
-  ]);
+  if (trustedProviderRegion) {
+    rows.push([
+      {
+        text: "🔗 اتصال به شهر موجود",
+        callback_data: `${ADMIN_REGION_LINK_PREFIX}${region.region_id}`,
+      },
+    ]);
+    rows.push([
+      {
+        text: "➕ افزودن شهر زیر استان",
+        callback_data: `${ADMIN_REGION_ADD_PREFIX}${region.region_id}`,
+      },
+    ]);
+  }
   if (region.status !== "disabled") {
     rows.push([
       {
@@ -4639,6 +4717,15 @@ async function openAdminRegion(
   const auditLines = audit.map((entry) =>
     `• ${escapeHtml(entry.action_type)} — ${escapeHtml(entry.previous_status)} ← ${escapeHtml(entry.new_status)} — ${escapeHtml(formatRegionDate(entry.created_at))}`,
   );
+  const evidenceLines = formatRegionEvidence(region.source_evidence);
+  const diagnosticLines = diagnostics.flatMap((item) => [
+    `• قبض …${escapeHtml(item.bill_id_last4)} — ${escapeHtml(item.last_fetch_status || "ثبت نشده")}`,
+    `  اظهار کاربر: ${escapeHtml(item.request_province || "-")} / ${escapeHtml(item.request_county || "-")}`,
+    `  خروجی برق‌من: ${escapeHtml(item.provider_province || "-")} / ${escapeHtml(item.provider_county || item.provider_region || "-")}`,
+    ...(item.last_error
+      ? [`  خطا: ${escapeHtml(item.last_error.slice(0, 500))}`]
+      : []),
+  ]);
 
   await sendMessage(
     env,
@@ -4647,7 +4734,11 @@ async function openAdminRegion(
       "🗺 <b>جزئیات منطقه قبض</b>",
       "",
       `🗺 <b>استان:</b> ${escapeHtml(region.province_label)}`,
-      `🏙 <b>شهرستان:</b> ${escapeHtml(region.county_label)}`,
+      `🏙 <b>شهر/منطقه کاتالوگ:</b> ${escapeHtml(region.county_label)}`,
+      `📡 <b>منبع هویت:</b> ${escapeHtml(regionSourceLabel(region.region_source))}`,
+      ...(region.source_region_label
+        ? [`🏢 <b>عنوان منطقه در خروجی:</b> ${escapeHtml(region.source_region_label)}`]
+        : []),
       `${regionStatusEmoji(region.status)} <b>وضعیت:</b> ${regionStatusLabel(region.status)}`,
       `🔗 <b>شهر متصل:</b> ${linkedCity ? `${escapeHtml(linkedCity.province_label)} / ${escapeHtml(linkedCity.label)}` : "ندارد"}`,
       "",
@@ -4663,11 +4754,19 @@ async function openAdminRegion(
       `🔄 <b>آخرین Fetch:</b> ${escapeHtml(formatRegionDate(region.last_fetch_at))}`,
       `⚡ <b>اولین خاموشی:</b> ${escapeHtml(formatRegionDate(region.first_outage_at))}`,
       `⚡ <b>آخرین خاموشی:</b> ${escapeHtml(formatRegionDate(region.last_outage_at))}`,
+      ...(evidenceLines.length > 0
+        ? ["", "<b>فیلدهای واقعی خروجی برق‌من:</b>", ...evidenceLines]
+        : []),
+      ...(diagnosticLines.length > 0
+        ? ["", "<b>وضعیت قبض‌های متصل:</b>", ...diagnosticLines]
+        : []),
       ...(auditLines.length > 0
         ? ["", "<b>آخرین تصمیم‌ها:</b>", ...auditLines]
         : []),
       "",
-      "تأیید منطقه به‌تنهایی آن را عمومی نمی‌کند. اتصال به شهر موجود یا افزودن شهر نیز تا فعال‌شدن منابع آن شهر، چیزی را وارد منوی عمومی نمی‌کند.",
+      ...(trustedProviderRegion
+        ? ["تأیید منطقه به‌تنهایی آن را عمومی نمی‌کند. اتصال به شهر موجود یا افزودن شهر نیز تا فعال‌شدن منابع آن شهر، چیزی را وارد منوی عمومی نمی‌کند."]
+        : ["⚠️ این رکورد قدیمی بر پایه انتخاب کاربر است و تا مشاهده مجدد از خروجی برق‌من، تأیید یا اتصال آن مجاز نیست."]),
     ].join("\n"),
     { inline_keyboard: rows },
   );
@@ -5775,7 +5874,11 @@ async function handleCallbackQuery(
       const nextEnabled = setting.is_enabled !== 1;
       if (
         nextEnabled &&
-        !servicePasswordConfigured(setting, legacyServicePassword(env))
+        !servicePasswordConfigured(
+          setting,
+          legacyServicePassword(env),
+          servicePasswordPepper(env),
+        )
       ) {
         await answerCallbackQuery(
           env,
@@ -5804,6 +5907,21 @@ async function handleCallbackQuery(
       const serviceKey = servicePasswordKeyFromCode(code);
       if (!serviceKey) {
         await answerCallbackQuery(env, callbackQuery.id, "شناسه سرویس نامعتبر است.", true);
+        return;
+      }
+      if (!servicePasswordPepper(env)) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "کلید امن Worker تنظیم نشده است.",
+          true,
+        );
+        await sendMessage(
+          env,
+          chatId,
+          "ابتدا Secret با نام SERVICE_PASSWORD_PEPPER را برای Worker ثبت و دوباره Deploy کنید.",
+          adminMenuKeyboard(),
+        );
         return;
       }
       await clearAdminFlow(env.DB, telegramUserId);
@@ -6004,6 +6122,16 @@ async function handleCallbackQuery(
         );
         return;
       }
+      const region = await getRegionCatalog(env.DB, regionId);
+      if (!region || region.region_source !== "provider_output") {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "ابتدا باید منطقه از خروجی برق‌من تأیید شود.",
+          true,
+        );
+        return;
+      }
       await answerCallbackQuery(env, callbackQuery.id, "فهرست شهرها");
       await openAdminRegionLinkCities(
         env,
@@ -6020,6 +6148,16 @@ async function handleCallbackQuery(
           env,
           callbackQuery.id,
           "شناسه منطقه نامعتبر است.",
+          true,
+        );
+        return;
+      }
+      const region = await getRegionCatalog(env.DB, regionId);
+      if (!region || region.region_source !== "provider_output") {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "ابتدا باید منطقه از خروجی برق‌من تأیید شود.",
           true,
         );
         return;
@@ -6059,6 +6197,18 @@ async function handleCallbackQuery(
           true,
         );
         return;
+      }
+      if (status === "approved") {
+        const region = await getRegionCatalog(env.DB, regionId);
+        if (!region || region.region_source !== "provider_output") {
+          await answerCallbackQuery(
+            env,
+            callbackQuery.id,
+            "تأیید فقط برای منطقه استخراج‌شده از خروجی برق‌من مجاز است.",
+            true,
+          );
+          return;
+        }
       }
       const updated = await setRegionCatalogStatus(
         env.DB,

@@ -1,5 +1,8 @@
 import { revealBillId, type SpecialLookupRequest } from "./special-requests";
-import { recordRegionFetchObservation } from "./regions";
+import {
+  recordRegionFetchObservation,
+  type ProviderRegionObservation,
+} from "./regions";
 import type { D1Database, Env } from "./types";
 
 export interface SpecialFetchTarget {
@@ -106,7 +109,9 @@ async function getServiceRequest(
       "bill_id_ciphertext, bill_id_hash, bill_id_last4, status, admin_note, provider_key, " +
       "created_at, updated_at, decided_at, reminder_minutes, last_fetched_at, " +
       "last_fetch_status, last_error, observed_region_id, observed_province, " +
-      "observed_county FROM special_lookup_requests WHERE request_id = ?",
+      "observed_county, provider_province, provider_county, provider_region, " +
+      "provider_region_source, provider_region_evidence " +
+      "FROM special_lookup_requests WHERE request_id = ?",
   ).bind(requestId).first<SpecialRequestServiceRow>();
 }
 
@@ -116,7 +121,9 @@ export async function listSpecialFetchTargets(env: Env): Promise<SpecialFetchTar
       "bill_id_ciphertext, bill_id_hash, bill_id_last4, status, admin_note, provider_key, " +
       "created_at, updated_at, decided_at, reminder_minutes, last_fetched_at, " +
       "last_fetch_status, last_error, observed_region_id, observed_province, " +
-      "observed_county FROM special_lookup_requests " +
+      "observed_county, provider_province, provider_county, provider_region, " +
+      "provider_region_source, provider_region_evidence " +
+      "FROM special_lookup_requests " +
       "WHERE status = 'active' ORDER BY created_at ASC",
   ).all<SpecialRequestServiceRow>();
 
@@ -188,7 +195,34 @@ interface RawSpecialResult {
   request_id?: unknown;
   status?: unknown;
   error?: unknown;
+  provider_region?: unknown;
   outages?: unknown;
+}
+
+function normalizeProviderRegion(value: unknown): ProviderRegionObservation {
+  if (!value || typeof value !== "object") {
+    return { province: "", county: "", region: "", source: "", evidence: "" };
+  }
+  const raw = value as {
+    province?: unknown;
+    county?: unknown;
+    region?: unknown;
+    source?: unknown;
+    evidence?: unknown;
+  };
+  let evidence = "";
+  try {
+    evidence = JSON.stringify(raw.evidence ?? []).slice(0, 4000);
+  } catch {
+    evidence = "";
+  }
+  return {
+    province: cleanText(raw.province, 80),
+    county: cleanText(raw.county, 80),
+    region: cleanText(raw.region, 80),
+    source: cleanText(raw.source, 80),
+    evidence,
+  };
 }
 
 async function normalizeIncomingOutages(
@@ -278,6 +312,7 @@ export async function synchronizeSpecialOutages(
     }
     const status = cleanText(item.status, 40) || "error";
     const errorText = cleanText(item.error, 1000);
+    const providerRegion = normalizeProviderRegion(item.provider_region);
     const previous = await listSpecialOutages(env.DB, requestId);
 
     if (status !== "ok") {
@@ -292,6 +327,7 @@ export async function synchronizeSpecialOutages(
           fetchedAt,
           false,
           [],
+          providerRegion,
         );
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
@@ -333,6 +369,7 @@ export async function synchronizeSpecialOutages(
         fetchedAt,
         true,
         current,
+        providerRegion,
       );
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
