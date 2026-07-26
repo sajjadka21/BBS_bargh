@@ -51,7 +51,7 @@ export interface ServicePasswordFailureState {
   lockedUntil: string | null;
 }
 
-const DEFAULT_ITERATIONS = 120_000;
+const HMAC_PASSWORD_MARKER = 0;
 const FAILURE_WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILURES = 5;
 
@@ -113,13 +113,50 @@ async function derivePasswordHash(
   return bytesToBase64(new Uint8Array(bits));
 }
 
+function requirePasswordPepper(passwordPepper: string): string {
+  const normalized = passwordPepper.trim();
+  if (!normalized) {
+    throw new Error("SERVICE_PASSWORD_PEPPER is not configured.");
+  }
+  return normalized;
+}
+
+async function deriveHmacPasswordHash(
+  password: string,
+  saltBase64: string,
+  passwordPepper: string,
+): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(requirePasswordPepper(passwordPepper)),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const payload = new TextEncoder().encode(`${saltBase64}\u0000${password}`);
+  const signature = await crypto.subtle.sign("HMAC", key, payload);
+  return bytesToBase64(new Uint8Array(signature));
+}
+
+async function deriveStoredPasswordHash(
+  password: string,
+  saltBase64: string,
+  iterations: number,
+  passwordPepper: string,
+): Promise<string> {
+  if (iterations === HMAC_PASSWORD_MARKER) {
+    return deriveHmacPasswordHash(password, saltBase64, passwordPepper);
+  }
+  return derivePasswordHash(password, saltBase64, iterations);
+}
+
 async function hashPassword(
   password: string,
-  iterations = DEFAULT_ITERATIONS,
+  passwordPepper: string,
 ): Promise<{ hash: string; salt: string; iterations: number }> {
   const salt = randomSalt();
-  const hash = await derivePasswordHash(password, salt, iterations);
-  return { hash, salt, iterations };
+  const hash = await deriveHmacPasswordHash(password, salt, passwordPepper);
+  return { hash, salt, iterations: HMAC_PASSWORD_MARKER };
 }
 
 export function servicePasswordLabel(serviceKey: ProtectedServiceKey): string {
@@ -165,8 +202,12 @@ export async function getServicePasswordSetting(
 export function servicePasswordConfigured(
   setting: ServicePasswordSetting,
   legacyPassword: string,
+  passwordPepper: string,
 ): boolean {
-  if (setting.password_hash && setting.password_salt) return true;
+  if (setting.password_hash && setting.password_salt) {
+    return setting.password_iterations !== HMAC_PASSWORD_MARKER ||
+      passwordPepper.trim().length > 0;
+  }
   return setting.uses_legacy_env === 1 && legacyPassword.trim().length > 0;
 }
 
@@ -174,12 +215,14 @@ export async function verifyServicePassword(
   setting: ServicePasswordSetting,
   password: string,
   legacyPassword: string,
+  passwordPepper: string,
 ): Promise<boolean> {
   if (setting.password_hash && setting.password_salt) {
-    const candidate = await derivePasswordHash(
+    const candidate = await deriveStoredPasswordHash(
       password,
       setting.password_salt,
       setting.password_iterations,
+      passwordPepper,
     );
     return secureBytesEqual(
       base64ToBytes(candidate),
@@ -362,9 +405,10 @@ export async function changeServicePassword(
   serviceKey: ProtectedServiceKey,
   password: string,
   adminTelegramUserId: string,
+  passwordPepper: string,
 ): Promise<ServicePasswordSetting> {
   const current = await getServicePasswordSetting(db, serviceKey);
-  const protectedPassword = await hashPassword(password);
+  const protectedPassword = await hashPassword(password, passwordPepper);
   const now = new Date().toISOString();
   const nextVersion = current.password_version + 1;
   const statements = [
@@ -438,7 +482,7 @@ export async function startAdminPasswordChangeFlow(
     adminTelegramUserId,
     chatId,
     serviceKey,
-    DEFAULT_ITERATIONS,
+    HMAC_PASSWORD_MARKER,
     now,
     now,
   ).run();
@@ -459,8 +503,9 @@ export async function storeAdminPasswordConfirmation(
   db: D1Database,
   adminTelegramUserId: string,
   password: string,
+  passwordPepper: string,
 ): Promise<void> {
-  const protectedPassword = await hashPassword(password);
+  const protectedPassword = await hashPassword(password, passwordPepper);
   await db.prepare(
     "UPDATE admin_password_change_flows SET state = 'awaiting_confirmation', " +
       "first_password_hash = ?, first_password_salt = ?, password_iterations = ?, " +
@@ -477,12 +522,14 @@ export async function storeAdminPasswordConfirmation(
 export async function confirmAdminPasswordMatches(
   flow: AdminPasswordChangeFlow,
   password: string,
+  passwordPepper: string,
 ): Promise<boolean> {
   if (!flow.first_password_hash || !flow.first_password_salt) return false;
-  const candidate = await derivePasswordHash(
+  const candidate = await deriveStoredPasswordHash(
     password,
     flow.first_password_salt,
     flow.password_iterations,
+    passwordPepper,
   );
   return secureBytesEqual(
     base64ToBytes(candidate),

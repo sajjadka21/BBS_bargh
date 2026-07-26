@@ -9,11 +9,36 @@ export type RegionCatalogStatus =
   | "disabled"
   | "rejected";
 
+export interface ProviderRegionObservation {
+  province: string;
+  county: string;
+  region: string;
+  source: string;
+  evidence: string;
+}
+
+export interface RegionBillDiagnostic {
+  request_id: string;
+  bill_id_last4: string;
+  request_province: string;
+  request_county: string;
+  provider_province: string;
+  provider_county: string;
+  provider_region: string;
+  provider_region_source: string;
+  last_fetch_status: string;
+  last_error: string;
+  last_fetched_at: string | null;
+}
+
 export interface RegionCatalogRecord {
   region_id: string;
   region_key: string;
   province_label: string;
   county_label: string;
+  region_source: string;
+  source_region_label: string;
+  source_evidence: string;
   status: RegionCatalogStatus;
   linked_province_key: string | null;
   linked_city_key: string | null;
@@ -53,6 +78,9 @@ const REGION_COLUMNS = [
   "r.region_key",
   "r.province_label",
   "r.county_label",
+  "r.region_source",
+  "r.source_region_label",
+  "r.source_evidence",
   "r.status",
   "r.linked_province_key",
   "r.linked_city_key",
@@ -126,21 +154,28 @@ async function regionIdentity(
 
 async function ensureRegion(
   db: D1Database,
-  province: string,
-  county: string,
+  providerRegion: ProviderRegionObservation,
   seenAt: string,
 ): Promise<RegionCatalogRecord | null> {
+  const province = cleanRegionLabel(providerRegion.province);
+  const county = cleanRegionLabel(
+    providerRegion.county || providerRegion.region,
+  );
   const identity = await regionIdentity(province, county);
   if (!identity) return null;
 
   await db.prepare(
     "INSERT INTO region_catalog " +
-      "(region_id, region_key, province_label, county_label, status, " +
-      "first_seen_at, last_seen_at, created_at, updated_at) " +
-      "VALUES (?, ?, ?, ?, 'observed', ?, ?, ?, ?) " +
+      "(region_id, region_key, province_label, county_label, region_source, " +
+      "source_region_label, source_evidence, status, first_seen_at, " +
+      "last_seen_at, created_at, updated_at) " +
+      "VALUES (?, ?, ?, ?, 'provider_output', ?, ?, 'observed', ?, ?, ?, ?) " +
       "ON CONFLICT(region_key) DO UPDATE SET " +
       "province_label = excluded.province_label, " +
       "county_label = excluded.county_label, " +
+      "region_source = 'provider_output', " +
+      "source_region_label = excluded.source_region_label, " +
+      "source_evidence = excluded.source_evidence, " +
       "last_seen_at = excluded.last_seen_at, " +
       "updated_at = excluded.updated_at",
   ).bind(
@@ -148,6 +183,8 @@ async function ensureRegion(
     identity.regionKey,
     identity.provinceLabel,
     identity.countyLabel,
+    cleanRegionLabel(providerRegion.region),
+    providerRegion.evidence.slice(0, 4000),
     seenAt,
     seenAt,
     seenAt,
@@ -163,11 +200,30 @@ export async function recordRegionFetchObservation(
   fetchedAt: string,
   succeeded: boolean,
   outages: SpecialOutageRow[],
+  providerRegion: ProviderRegionObservation,
 ): Promise<RegionCatalogRecord | null> {
+  const province = cleanRegionLabel(providerRegion.province);
+  const county = cleanRegionLabel(providerRegion.county);
+  const regionLabel = cleanRegionLabel(providerRegion.region);
+  const source = cleanRegionLabel(providerRegion.source);
+  const evidence = providerRegion.evidence.slice(0, 4000);
+
+  await db.prepare(
+    "UPDATE special_lookup_requests SET provider_province = ?, " +
+      "provider_county = ?, provider_region = ?, provider_region_source = ?, " +
+      "provider_region_evidence = ? WHERE request_id = ?",
+  ).bind(
+    province,
+    county,
+    regionLabel,
+    source,
+    evidence,
+    request.request_id,
+  ).run();
+
   const region = await ensureRegion(
     db,
-    request.province,
-    request.county,
+    { province, county, region: regionLabel, source, evidence },
     fetchedAt,
   );
   if (!region) return null;
@@ -216,22 +272,18 @@ export async function recordRegionFetchObservation(
       fetchedAt,
       region.region_id,
     ),
+    db.prepare(
+      "UPDATE special_lookup_requests SET observed_region_id = ?, " +
+        "observed_province = ?, observed_county = ? WHERE request_id = ?",
+    ).bind(
+      region.region_id,
+      region.province_label,
+      region.county_label,
+      request.request_id,
+    ),
   ];
 
   if (succeeded) {
-    statements.push(
-      db.prepare(
-        "UPDATE special_lookup_requests SET " +
-          "observed_region_id = ?, observed_province = ?, observed_county = ? " +
-          "WHERE request_id = ?",
-      ).bind(
-        region.region_id,
-        region.province_label,
-        region.county_label,
-        request.request_id,
-      ),
-    );
-
     for (const outage of outages) {
       statements.push(
         db.prepare(
@@ -252,6 +304,14 @@ export async function recordRegionFetchObservation(
   }
 
   await db.batch(statements);
+  await db.prepare(
+    "DELETE FROM region_catalog WHERE status = 'observed' " +
+      "AND region_source = 'legacy_user_input' " +
+      "AND NOT EXISTS (SELECT 1 FROM region_bill_links l " +
+      "WHERE l.region_id = region_catalog.region_id) " +
+      "AND NOT EXISTS (SELECT 1 FROM region_outage_observations o " +
+      "WHERE o.region_id = region_catalog.region_id)",
+  ).run();
   return getRegionCatalog(db, region.region_id);
 }
 
@@ -263,6 +323,9 @@ function parseRegionRecord(
     region_key: String(row.region_key),
     province_label: String(row.province_label),
     county_label: String(row.county_label),
+    region_source: String(row.region_source ?? "legacy_user_input"),
+    source_region_label: String(row.source_region_label ?? ""),
+    source_evidence: String(row.source_evidence ?? ""),
     status: String(row.status) as RegionCatalogStatus,
     linked_province_key: row.linked_province_key
       ? String(row.linked_province_key)
@@ -319,6 +382,22 @@ export async function listRegionCatalog(
   ).bind(limit).all<Record<string, unknown>>();
 
   return result.results.map(parseRegionRecord);
+}
+
+export async function listRegionBillDiagnostics(
+  db: D1Database,
+  regionId: string,
+  limit = 5,
+): Promise<RegionBillDiagnostic[]> {
+  const result = await db.prepare(
+    "SELECT r.request_id, r.bill_id_last4, r.province AS request_province, " +
+      "r.county AS request_county, r.provider_province, r.provider_county, " +
+      "r.provider_region, r.provider_region_source, r.last_fetch_status, " +
+      "r.last_error, r.last_fetched_at FROM special_lookup_requests r " +
+      "JOIN region_bill_links l ON l.request_id = r.request_id " +
+      "WHERE l.region_id = ? ORDER BY r.last_fetched_at DESC LIMIT ?",
+  ).bind(regionId, limit).all<RegionBillDiagnostic>();
+  return result.results;
 }
 
 async function recordRegionAudit(

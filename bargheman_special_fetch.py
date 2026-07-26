@@ -48,6 +48,23 @@ ID_ALIASES = {
     "id", "outageid", "blackoutid", "eventid", "rowid", "کد", "شناسهخاموشی",
 }
 
+PROVINCE_ALIASES = {
+    "province", "provincename", "provincetitle", "state", "statename",
+    "ostan", "ostanname", "استان", "ناماستان",
+}
+COUNTY_ALIASES = {
+    "county", "countyname", "countytitle", "city", "cityname", "citytitle",
+    "town", "townname", "shahrestan", "shahrestanname", "شهرستان",
+    "نامشهرستان", "شهر", "نامشهر",
+}
+REGION_ALIASES = {
+    "region", "regionname", "regiontitle", "area", "areaname", "areatitle",
+    "district", "districtname", "districttitle", "zone", "zonename",
+    "zonetitle", "office", "officename", "affairs", "affairsname",
+    "منطقه", "ناممنطقه", "ناحیه", "نامناحیه", "امور", "نامامور",
+    "اداره", "ناماداره",
+}
+
 
 def required_env(name: str) -> str:
     value = os.environ.get(name, "").strip()
@@ -160,6 +177,69 @@ def scalar_items(value: object) -> Iterable[tuple[str, object]]:
             yield from scalar_items(child)
         elif not isinstance(child, list):
             yield str(key), child
+
+
+def scalar_items_with_paths(
+    value: object,
+    prefix: str = "",
+) -> Iterable[tuple[str, str, object]]:
+    if not isinstance(value, dict):
+        return
+    for key, child in value.items():
+        path = f"{prefix}/{key}" if prefix else f"/{key}"
+        if isinstance(child, dict):
+            yield from scalar_items_with_paths(child, path)
+        elif isinstance(child, list):
+            for index, item in enumerate(child[:20]):
+                item_path = f"{path}/{index}"
+                if isinstance(item, dict):
+                    yield from scalar_items_with_paths(item, item_path)
+                elif not isinstance(item, list):
+                    yield item_path, str(key), item
+        else:
+            yield path, str(key), child
+
+
+def provider_region_metadata(record: dict[str, Any]) -> dict[str, object]:
+    values: dict[str, str] = {"province": "", "county": "", "region": ""}
+    evidence: list[dict[str, str]] = []
+    alias_groups = (
+        ("province", PROVINCE_ALIASES),
+        ("county", COUNTY_ALIASES),
+        ("region", REGION_ALIASES),
+    )
+
+    for path, key, raw_value in scalar_items_with_paths(record):
+        normalized_key = normalize_key(key)
+        text = clean_text(raw_value)
+        if not text or len(text) > 160:
+            continue
+        if normalized_key.endswith(("id", "code", "key")) or text.isdigit():
+            continue
+        for field, aliases in alias_groups:
+            matched = normalized_key in aliases or any(
+                len(alias) >= 5 and alias in normalized_key
+                for alias in aliases
+            )
+            if not matched:
+                continue
+            evidence.append({
+                "field": field,
+                "key": key[:80],
+                "path": path[:220],
+                "value": text[:160],
+            })
+            if not values[field]:
+                values[field] = text[:80]
+            break
+
+    return {
+        "province": values["province"],
+        "county": values["county"],
+        "region": values["region"],
+        "source": "get_bills",
+        "evidence": evidence[:20],
+    }
 
 
 def bill_ids_in_record(record: dict[str, Any]) -> set[str]:
@@ -466,9 +546,17 @@ def main() -> int:
                 "request_id": request_id,
                 "status": "not_registered",
                 "error": "این شناسه قبض در حساب برق‌من ثبت نشده است.",
+                "provider_region": {
+                    "province": "",
+                    "county": "",
+                    "region": "",
+                    "source": "get_bills_not_found",
+                    "evidence": [],
+                },
                 "outages": [],
             })
             continue
+        region_metadata = provider_region_metadata(record)
         try:
             body = render_template(template, record, bill_id)
             response = session.post(
@@ -488,6 +576,7 @@ def main() -> int:
                     "request_id": request_id,
                     "status": "parse_error",
                     "error": "پاسخ برق‌من دریافت شد اما ساختار خاموشی قابل تشخیص نبود؛ Bootstrap/Parser باید بررسی شود.",
+                    "provider_region": region_metadata,
                     "outages": [],
                 })
             else:
@@ -495,6 +584,7 @@ def main() -> int:
                     "request_id": request_id,
                     "status": "ok",
                     "error": "",
+                    "provider_region": region_metadata,
                     "outages": outages,
                 })
         except Exception as exc:
@@ -502,6 +592,7 @@ def main() -> int:
                 "request_id": request_id,
                 "status": "error",
                 "error": str(exc)[:1000],
+                "provider_region": region_metadata,
                 "outages": [],
             })
 
@@ -515,15 +606,46 @@ def main() -> int:
         },
     )
 
-    if expires and (expires - now).total_seconds() <= 14 * 24 * 60 * 60:
+    successful_count = sum(1 for item in results if item.get("status") == "ok")
+    if targets and successful_count == 0:
+        statuses = ", ".join(
+            sorted({clean_text(item.get("status")) or "error" for item in results})
+        )
+        send_health(
+            "fetch_failed",
+            f"هیچ قبضی Fetch موفق نداشت. وضعیت‌ها: {statuses or 'بدون نتیجه'}",
+            expires,
+        )
+    elif expires and (expires - now).total_seconds() <= 14 * 24 * 60 * 60:
         send_health("expiring", "JWT برق‌من کمتر از ۱۴ روز دیگر منقضی می‌شود.", expires)
     else:
         send_health("ok", "API برق‌من با موفقیت پاسخ داد.", expires)
+
+    diagnostics = []
+    target_by_request = {
+        clean_text(target.get("request_id")): target
+        for target in targets
+        if isinstance(target, dict)
+    }
+    for item in results:
+        request_id = clean_text(item.get("request_id"))
+        target = target_by_request.get(request_id, {})
+        diagnostics.append({
+            "request_id": request_id,
+            "bill_last4": clean_text(target.get("bill_id_last4")),
+            "status": clean_text(item.get("status")),
+            "error": clean_text(item.get("error"))[:500],
+            "provider_region": item.get("provider_region", {}),
+            "outage_count": len(item.get("outages", []))
+                if isinstance(item.get("outages"), list) else 0,
+        })
 
     print(json.dumps({
         "ok": True,
         "target_count": len(targets),
         "result_count": len(results),
+        "successful_count": successful_count,
+        "results": diagnostics,
         "worker": sync_result,
         "token_expires_at": expires.isoformat() if expires else None,
     }, ensure_ascii=False, indent=2))

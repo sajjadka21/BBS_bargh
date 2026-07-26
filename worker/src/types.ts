@@ -29,6 +29,7 @@ export interface Env {
   TELEGRAM_WEBHOOK_SECRET: string;
   SYNC_SECRET: string;
   PERSONALIZATION_PASSWORD?: string;
+  SERVICE_PASSWORD_PEPPER?: string;
   ADMIN_TELEGRAM_USER_ID?: string;
   NOTIFY_CHAT_ID?: string;
   GITHUB_ACTIONS_TOKEN?: string;
