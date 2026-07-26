@@ -138,11 +138,15 @@ async function regionIdentity(
   const provinceKey = normalizedRegionPart(provinceLabel);
   const countyKey = normalizedRegionPart(countyLabel);
 
-  if (provinceKey.length < 2 || countyKey.length < 2) {
+  // Provider output can contain only a distribution region/company
+  // without a trustworthy province or county.
+  if (countyKey.length < 2) {
     return null;
   }
 
-  const regionKey = `${provinceKey}\u001f${countyKey}`;
+  const regionKey = provinceKey.length >= 2
+    ? `${provinceKey}\u001f${countyKey}`
+    : `\u001f${countyKey}`;
   const digest = await sha256(regionKey);
   return {
     regionId: digest.slice(0, 24),

@@ -18,6 +18,7 @@ import requests
 
 API_BASE = "https://uiapi2.saapa.ir"
 GET_BILLS_PATH = "/api/ebills/GetBills"
+ADD_BILL_PATH = "/api/ebills/AddBill"
 PLANNED_PATH = "/api/ebills/PlannedBlackoutsReport"
 TEHRAN = ZoneInfo("Asia/Tehran")
 DIGIT_TRANSLATION = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -201,8 +202,13 @@ def scalar_items_with_paths(
 
 
 def provider_region_metadata(record: dict[str, Any]) -> dict[str, object]:
-    values: dict[str, str] = {"province": "", "county": "", "region": ""}
+    values: dict[str, str] = {
+        "province": "",
+        "county": "",
+        "region": "",
+    }
     evidence: list[dict[str, str]] = []
+
     alias_groups = (
         ("province", PROVINCE_ALIASES),
         ("county", COUNTY_ALIASES),
@@ -212,25 +218,54 @@ def provider_region_metadata(record: dict[str, Any]) -> dict[str, object]:
     for path, key, raw_value in scalar_items_with_paths(record):
         normalized_key = normalize_key(key)
         text = clean_text(raw_value)
+
         if not text or len(text) > 160:
             continue
+
+        # Bargheman GetBills identifies the electricity distribution
+        # company/region through co_code and co_code_title.
+        if normalized_key == "cocodetitle":
+            evidence.append({
+                "field": "region",
+                "key": key[:80],
+                "path": path[:220],
+                "value": text[:160],
+            })
+            if not values["region"]:
+                values["region"] = text[:80]
+            continue
+
+        if normalized_key == "cocode":
+            evidence.append({
+                "field": "region_code",
+                "key": key[:80],
+                "path": path[:220],
+                "value": text[:160],
+            })
+            continue
+
         if normalized_key.endswith(("id", "code", "key")) or text.isdigit():
             continue
+
         for field, aliases in alias_groups:
             matched = normalized_key in aliases or any(
                 len(alias) >= 5 and alias in normalized_key
                 for alias in aliases
             )
+
             if not matched:
                 continue
+
             evidence.append({
                 "field": field,
                 "key": key[:80],
                 "path": path[:220],
                 "value": text[:160],
             })
+
             if not values[field]:
                 values[field] = text[:80]
+
             break
 
     return {
@@ -467,6 +502,108 @@ def get_targets() -> list[dict[str, Any]]:
     return [target for target in targets if isinstance(target, dict)]
 
 
+def fetch_bills_body(
+    session: requests.Session,
+    headers: dict[str, str],
+) -> object:
+    response = session.get(
+        API_BASE + GET_BILLS_PATH,
+        params={"_timeStamp": str(int(time.time() * 1000))},
+        headers=headers,
+        timeout=45,
+    )
+
+    if response.status_code in (401, 403):
+        raise RuntimeError(
+            f"Bargheman GetBills authorization was rejected "
+            f"with HTTP {response.status_code}."
+        )
+
+    response.raise_for_status()
+    return response.json()
+
+
+def bargheman_error_text(body: object) -> str:
+    if not isinstance(body, dict):
+        return ""
+
+    error = body.get("error")
+
+    if isinstance(error, dict):
+        for key in ("message", "Message", "description", "detail"):
+            value = clean_text(error.get(key))
+            if value:
+                return value
+
+    if error not in (None, "", [], {}):
+        value = clean_text(error)
+        if value:
+            return value
+
+    return clean_text(body.get("message"))
+
+
+def add_bill_to_bargheman(
+    session: requests.Session,
+    headers: dict[str, str],
+    bill_id: str,
+    bill_title: str,
+) -> None:
+    payload = {
+        "No": None,
+        "id": None,
+        "bill_title": bill_title[:60],
+        "bill_identifier": bill_id,
+        "bill_type": 2,
+        "status": None,
+    }
+
+    response = session.post(
+        API_BASE + ADD_BILL_PATH,
+        headers=headers,
+        data=json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8"),
+        timeout=45,
+    )
+
+    if response.status_code in (401, 403):
+        raise RuntimeError(
+            f"Bargheman AddBill authorization was rejected "
+            f"with HTTP {response.status_code}."
+        )
+
+    response.raise_for_status()
+
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise RuntimeError(
+            "Bargheman AddBill returned invalid JSON."
+        ) from exc
+
+    if not isinstance(body, dict):
+        raise RuntimeError(
+            "Bargheman AddBill returned an invalid response."
+        )
+
+    api_status = body.get("status")
+    api_error = body.get("error")
+
+    if api_status not in (200, "200") or api_error not in (
+        None,
+        "",
+        [],
+        {},
+    ):
+        detail = bargheman_error_text(body)
+        raise RuntimeError(
+            detail or "Bargheman rejected automatic bill registration."
+        )
+
+
 def main() -> int:
     authorization = required_env("BARGHEMAN_AUTHORIZATION")
     template_text = required_env("BARGHEMAN_PLANNED_TEMPLATE")
@@ -542,20 +679,72 @@ def main() -> int:
             continue
         record = find_bill_record(bills_body, bill_id, template)
         if not record:
-            results.append({
-                "request_id": request_id,
-                "status": "not_registered",
-                "error": "این شناسه قبض در حساب برق‌من ثبت نشده است.",
-                "provider_region": {
-                    "province": "",
-                    "county": "",
-                    "region": "",
-                    "source": "get_bills_not_found",
-                    "evidence": [],
-                },
-                "outages": [],
-            })
-            continue
+            registration_error = ""
+
+            bill_title = clean_text(
+                target.get("request_label")
+                or target.get("label")
+                or target.get("title")
+            )[:60]
+
+            if not bill_title:
+                bill_title = f"BBS {bill_id[-4:]}"
+
+            try:
+                add_bill_to_bargheman(
+                    session,
+                    headers,
+                    bill_id,
+                    bill_title,
+                )
+            except Exception as exc:
+                registration_error = str(exc)[:700]
+
+            # AddBill normally becomes visible immediately, but retry
+            # GetBills briefly to tolerate provider-side propagation.
+            for retry_delay in (0, 1, 2):
+                if retry_delay:
+                    time.sleep(retry_delay)
+
+                try:
+                    bills_body = fetch_bills_body(session, headers)
+                except Exception as exc:
+                    registration_error = str(exc)[:700]
+                    break
+
+                record = find_bill_record(
+                    bills_body,
+                    bill_id,
+                    template,
+                )
+
+                if record:
+                    break
+
+            if not record:
+                error = (
+                    "??? ?????? ??? ????? ??? ?? ?????? "
+                    "????? ?? ????? ???."
+                )
+
+                if registration_error:
+                    error = f"{error} {registration_error}"
+
+                results.append({
+                    "request_id": request_id,
+                    "status": "not_registered",
+                    "error": error[:1000],
+                    "provider_region": {
+                        "province": "",
+                        "county": "",
+                        "region": "",
+                        "source": "add_bill_not_confirmed",
+                        "evidence": [],
+                    },
+                    "outages": [],
+                })
+                continue
+
         region_metadata = provider_region_metadata(record)
         try:
             body = render_template(template, record, bill_id)
