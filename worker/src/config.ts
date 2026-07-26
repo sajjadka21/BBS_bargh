@@ -41,7 +41,7 @@ export function getRuntimeCities(): CityConfig[] {
 export const CITIES = runtimeCities;
 export const PROVINCES_BUTTON = "🗺 استان‌ها";
 export const PERSONAL_OUTAGE_BUTTON = "⚡ خاموشی من";
-export const NOTIFICATION_CENTER_BUTTON = "🔔 مرکز اعلان‌ها";
+export const NOTIFICATION_CENTER_BUTTON = "🔔 شهرهای من";
 export const SPECIAL_LOOKUP_BUTTON = "🧾 قبض من";
 export const SUPPORT_BUTTON = "💛 حمایت از پروژه";
 export const ADMIN_PANEL_BUTTON = "🛡 مدیریت";

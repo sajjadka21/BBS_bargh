@@ -170,6 +170,7 @@ export interface NotificationCenterCityEntry {
 }
 
 export interface NotificationCenterPayload {
+  cycleKey?: string;
   cities: NotificationCenterCityEntry[];
 }
 

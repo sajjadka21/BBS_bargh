@@ -152,6 +152,10 @@ function cleanupStatements(db: D1Database) {
         "WHERE julianday(sent_at) < julianday('now', '-90 days')",
     ),
     db.prepare(
+      "DELETE FROM city_notification_claims " +
+        "WHERE julianday(claimed_at) < julianday('now', '-6 hours')",
+    ),
+    db.prepare(
       "DELETE FROM city_notification_events " +
         "WHERE julianday(created_at) < julianday('now', '-30 days')",
     ),
@@ -764,6 +768,61 @@ export async function listPendingCityNotificationEvents(
     });
   }
   return parsed;
+}
+
+export async function claimCityNotificationEvents(
+  db: D1Database,
+  telegramUserId: string,
+  eventKeys: string[],
+  claimToken: string,
+): Promise<Set<string>> {
+  const uniqueEventKeys = [...new Set(eventKeys)];
+  if (uniqueEventKeys.length === 0) {
+    return new Set();
+  }
+
+  const claimedAt = new Date().toISOString();
+  const results = await db.batch(
+    uniqueEventKeys.map((eventKey) =>
+      db
+        .prepare(
+          "INSERT INTO city_notification_claims " +
+            "(telegram_user_id, event_key, claim_token, claimed_at) " +
+            "VALUES (?, ?, ?, ?) " +
+            "ON CONFLICT(telegram_user_id, event_key) DO UPDATE SET " +
+            "claim_token = excluded.claim_token, " +
+            "claimed_at = excluded.claimed_at " +
+            "WHERE julianday(city_notification_claims.claimed_at) " +
+            "< julianday('now', '-4 hours')",
+        )
+        .bind(telegramUserId, eventKey, claimToken, claimedAt),
+    ),
+  );
+
+  const claimed = new Set<string>();
+  results.forEach((result, index) => {
+    if ((result.meta.changes ?? 0) > 0) {
+      const eventKey = uniqueEventKeys[index];
+      if (eventKey) {
+        claimed.add(eventKey);
+      }
+    }
+  });
+  return claimed;
+}
+
+export async function releaseCityNotificationClaims(
+  db: D1Database,
+  telegramUserId: string,
+  claimToken: string,
+): Promise<void> {
+  await db
+    .prepare(
+      "DELETE FROM city_notification_claims " +
+        "WHERE telegram_user_id = ? AND claim_token = ?",
+    )
+    .bind(telegramUserId, claimToken)
+    .run();
 }
 
 export async function recordCityNotificationDelivery(
@@ -1809,6 +1868,10 @@ export async function runDatabaseMaintenance(
     db.prepare(
       "DELETE FROM city_notification_deliveries " +
         "WHERE julianday(sent_at) < julianday('now', '-90 days')",
+    ),
+    db.prepare(
+      "DELETE FROM city_notification_claims " +
+        "WHERE julianday(claimed_at) < julianday('now', '-6 hours')",
     ),
     db.prepare(
       "DELETE FROM city_notification_events " +
