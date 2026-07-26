@@ -72,6 +72,18 @@ const specialOutagesSource = fs.readFileSync(
   path.join(workerRoot, "src", "special-outages.ts"),
   "utf8",
 );
+const wranglerConfig = fs.readFileSync(
+  path.join(workerRoot, "wrangler.jsonc"),
+  "utf8",
+);
+const finalCityNotificationsMigration = fs.readFileSync(
+  path.join(
+    workerRoot,
+    "migrations",
+    "0019_final_city_notifications.sql",
+  ),
+  "utf8",
+);
 
 const errors = [];
 
@@ -105,7 +117,7 @@ requireOccurrences(
 
 requireText(
   config,
-  'NOTIFICATION_CENTER_BUTTON = "🔔 مرکز اعلان‌ها"',
+  'NOTIFICATION_CENTER_BUTTON = "🔔 شهرهای من"',
   "notification center button",
 );
 requireOccurrences(
@@ -270,6 +282,36 @@ requireOccurrences(
   "runScheduledCityNotifications",
   2,
   "scheduled city notifications",
+);
+requireText(
+  wranglerConfig,
+  '"0 */3 * * *"',
+  "three-hour city notification cron",
+);
+requireText(
+  wranglerConfig,
+  '"7,22,37,52 * * * *"',
+  "quarter-hour reminder cron",
+);
+requireText(
+  databaseSource,
+  "claimCityNotificationEvents",
+  "per-user event claim persistence",
+);
+requireText(
+  databaseSource,
+  "releaseCityNotificationClaims",
+  "city notification claim release",
+);
+requireText(
+  finalCityNotificationsMigration,
+  "CREATE TABLE IF NOT EXISTS city_notification_claims",
+  "city notification claim migration",
+);
+requireText(
+  telegram,
+  "خلاصه سه‌ساعته شهرهای من",
+  "three-hour aggregate user message",
 );
 
 if (telegram.includes("env.NOTIFY_CHAT_ID?.trim()")) {

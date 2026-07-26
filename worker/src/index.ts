@@ -684,30 +684,30 @@ export default {
       );
       return;
     }
+
+    if (controller.cron === "0 */3 * * *") {
+      ctx.waitUntil(
+        runScheduledCityNotifications(env).then((cityNotifications) => {
+          console.log("Three-hour city notification cycle completed", {
+            cityNotifications,
+          });
+        }),
+      );
+      return;
+    }
+
     ctx.waitUntil(
       Promise.all([
-        runScheduledCityNotifications(env),
         runScheduledPersonalReminders(env),
         runScheduledSpecialReminders(env),
         notifyAdminWaitingManualOperations(env),
-      ]).then(
-        ([
-          cityNotifications,
+      ]).then(([personal, special, waitingOperations]) => {
+        console.log("Scheduled reminder checks completed", {
           personal,
           special,
           waitingOperations,
-        ]) => {
-          console.log(
-            "Scheduled checks completed",
-            {
-              cityNotifications,
-              personal,
-              special,
-              waitingOperations,
-            },
-          );
-        },
-      ),
+        });
+      }),
     );
   },
 };
