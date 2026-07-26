@@ -84,6 +84,18 @@ const finalCityNotificationsMigration = fs.readFileSync(
   ),
   "utf8",
 );
+const servicePasswordsSource = fs.readFileSync(
+  path.join(workerRoot, "src", "service-passwords.ts"),
+  "utf8",
+);
+const servicePasswordsMigration = fs.readFileSync(
+  path.join(
+    workerRoot,
+    "migrations",
+    "0020_admin_password_management.sql",
+  ),
+  "utf8",
+);
 
 const errors = [];
 
@@ -149,6 +161,72 @@ requireOccurrences(
   "ADMIN_REGIONS_BUTTON",
   2,
   "admin region catalog button wiring",
+);
+
+requireText(
+  config,
+  'ADMIN_PASSWORDS_BUTTON = "🔐 مدیریت رمزها"',
+  "admin password management button",
+);
+requireOccurrences(
+  config,
+  "ADMIN_PASSWORDS_BUTTON",
+  2,
+  "admin password management button wiring",
+);
+
+for (const callback of [
+  "ADMIN_PASSWORDS_CALLBACK",
+  "ADMIN_PASSWORD_SERVICE_PREFIX",
+  "ADMIN_PASSWORD_TOGGLE_PREFIX",
+  "ADMIN_PASSWORD_CHANGE_PREFIX",
+]) {
+  requireOccurrences(
+    telegram,
+    callback,
+    3,
+    "admin password callback wiring",
+  );
+}
+
+for (const table of [
+  "service_password_settings",
+  "service_password_grants",
+  "service_password_attempts",
+  "service_password_flows",
+  "admin_password_change_flows",
+  "admin_password_audit",
+]) {
+  requireText(
+    servicePasswordsMigration,
+    table,
+    "service password migration",
+  );
+}
+
+for (const functionName of [
+  "verifyServicePassword",
+  "changeServicePassword",
+  "setServicePasswordEnabled",
+  "recordServicePasswordFailure",
+  "authorizeServicePassword",
+]) {
+  requireText(
+    servicePasswordsSource,
+    functionName,
+    "service password implementation",
+  );
+}
+requireText(
+  servicePasswordsSource,
+  'name: "PBKDF2"',
+  "service password hashing",
+);
+requireOccurrences(
+  telegram,
+  "ensureProtectedServiceAccess",
+  5,
+  "protected service enforcement",
 );
 
 for (const callback of [

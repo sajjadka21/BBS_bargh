@@ -6,6 +6,7 @@ import {
   ADMIN_UPDATES_BUTTON,
   ADMIN_SPECIAL_REQUESTS_BUTTON,
   ADMIN_FEATURE_CONTROLS_BUTTON,
+  ADMIN_PASSWORDS_BUTTON,
   ADMIN_REGIONS_BUTTON,
   ADMIN_ADD_CITY_BUTTON,
   ADMIN_AUTO_SOURCE_BUTTON,
@@ -106,7 +107,6 @@ import {
   setSupportFlow,
 } from "./support";
 import {
-  authorizeTelegramUser,
   claimCityNotificationEvents,
   claimUpdate,
   clearPersonalizationFlow,
@@ -139,7 +139,6 @@ import {
   isFeatureEnabledForUser,
   queueCityNotificationEvent,
   recordCityNotificationDelivery,
-  recordPasswordFailure,
   recordPersonalChangeDeliveries,
   recordPersonalNotificationDeliveries,
   recordReminderDeliveries,
@@ -166,6 +165,32 @@ import {
   type RegionCatalogRecord,
   type RegionCatalogStatus,
 } from "./regions";
+import {
+  authorizeServicePassword,
+  changeServicePassword,
+  clearAdminPasswordChangeFlow,
+  clearServicePasswordFlow,
+  confirmAdminPasswordMatches,
+  getAdminPasswordChangeFlow,
+  getServicePasswordFlow,
+  getServicePasswordLock,
+  getServicePasswordSetting,
+  isServicePasswordAuthorized,
+  listAdminPasswordAudit,
+  listServicePasswordSettings,
+  recordServicePasswordFailure,
+  servicePasswordCode,
+  servicePasswordConfigured,
+  servicePasswordKeyFromCode,
+  servicePasswordLabel,
+  setServicePasswordEnabled,
+  setServicePasswordFlow,
+  startAdminPasswordChangeFlow,
+  storeAdminPasswordConfirmation,
+  verifyServicePassword,
+  type ProtectedServiceKey,
+  type ServicePasswordSetting,
+} from "./service-passwords";
 import type {
   AuthorizedPersonalProfile,
   Env,
@@ -236,6 +261,10 @@ const ADMIN_BULK_ACCEPT_PREFIX = "admin_bulk_accept:";
 const ADMIN_BULK_REJECT_PREFIX = "admin_bulk_reject:";
 const ADMIN_SPECIAL_CALLBACK = "admin_special";
 const ADMIN_FEATURES_CALLBACK = "admin_features";
+const ADMIN_PASSWORDS_CALLBACK = "admin_passwords";
+const ADMIN_PASSWORD_SERVICE_PREFIX = "admin_password_service:";
+const ADMIN_PASSWORD_TOGGLE_PREFIX = "admin_password_toggle:";
+const ADMIN_PASSWORD_CHANGE_PREFIX = "admin_password_change:";
 const ADMIN_FEATURE_GLOBAL_TOGGLE_PREFIX = "afg:";
 const ADMIN_FEATURE_USER_PREFIX = "afu:";
 const ADMIN_FEATURE_USER_SET_PREFIX = "afus:";
@@ -1588,6 +1617,17 @@ async function handleSpecialLookupTextFlow(
     } else {
       await openSpecialLookupHome(env, chatId, telegramUserId);
     }
+    return true;
+  }
+
+  const authorized = await ensureProtectedServiceAccess(
+    env,
+    chatId,
+    telegramUserId,
+    "special_lookup",
+  );
+  if (!authorized) {
+    await clearSpecialLookupFlow(env.DB, telegramUserId);
     return true;
   }
 
@@ -3739,49 +3779,178 @@ async function ensurePersonalizationFeatureEnabled(
   return false;
 }
 
-async function ensureAuthorizedUser(
+function legacyServicePassword(env: Env): string {
+  return env.PERSONALIZATION_PASSWORD?.trim() ?? "";
+}
+
+async function ensureProtectedServiceAccess(
   env: Env,
   chatId: string,
   telegramUserId: string,
+  serviceKey: ProtectedServiceKey,
 ): Promise<boolean> {
-  const user = await getTelegramUser(env.DB, telegramUserId);
-  if (user?.is_authorized === 1) {
+  const setting = await getServicePasswordSetting(env.DB, serviceKey);
+  if (setting.is_enabled !== 1) {
+    await clearServicePasswordFlow(env.DB, telegramUserId);
     return true;
   }
-  const lockMinutes = activeLockMinutes(user?.locked_until ?? null);
+  if (await isServicePasswordAuthorized(env.DB, telegramUserId, setting)) {
+    await clearServicePasswordFlow(env.DB, telegramUserId);
+    return true;
+  }
+  const lockedUntil = await getServicePasswordLock(
+    env.DB,
+    telegramUserId,
+    serviceKey,
+  );
+  const lockMinutes = activeLockMinutes(lockedUntil);
   if (lockMinutes > 0) {
+    await clearServicePasswordFlow(env.DB, telegramUserId);
     await sendMessage(
       env,
       chatId,
-      `به‌دلیل چند تلاش ناموفق، ورود موقتاً قفل است. حدود ${toPersianDigits(lockMinutes)} دقیقه دیگر دوباره امتحان کنید.`,
+      `به‌دلیل چند تلاش ناموفق، ورود «${escapeHtml(servicePasswordLabel(serviceKey))}» موقتاً قفل است. حدود ${toPersianDigits(lockMinutes)} دقیقه دیگر دوباره امتحان کنید.`,
       mainMenuFor(env, telegramUserId),
     );
     return false;
   }
-  const configuredPassword = env.PERSONALIZATION_PASSWORD?.trim() ?? "";
-  if (!configuredPassword) {
+  if (!servicePasswordConfigured(setting, legacyServicePassword(env))) {
+    await clearServicePasswordFlow(env.DB, telegramUserId);
     await sendMessage(
       env,
       chatId,
-      "قابلیت «خاموشی من» هنوز توسط مدیر فعال نشده است.",
+      `قابلیت «${escapeHtml(servicePasswordLabel(serviceKey))}» رمز فعال دارد، اما هنوز رمزی توسط مدیر تنظیم نشده است.`,
       mainMenuFor(env, telegramUserId),
     );
     return false;
   }
-  await setPersonalizationFlow(
+  await setServicePasswordFlow(
     env.DB,
     telegramUserId,
     chatId,
-    PERSONALIZATION_FLOW_PASSWORD,
-    null,
-    null,
+    serviceKey,
   );
   await sendMessage(
     env,
     chatId,
-    "برای فعال‌سازی «خاموشی من»، رمز مشترک را ارسال کنید. رمز را فقط در گفت‌وگوی خصوصی با ربات وارد کنید.",
+    `برای ورود به «${escapeHtml(servicePasswordLabel(serviceKey))}»، رمز را ارسال کنید. رمز را فقط در گفت‌وگوی خصوصی با ربات وارد کنید.`,
+    {
+      keyboard: [[{ text: CANCEL_BUTTON }, { text: MAIN_MENU_BUTTON }]],
+      resize_keyboard: true,
+      is_persistent: true,
+    },
   );
   return false;
+}
+
+async function openProtectedServiceAfterAuthorization(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+  serviceKey: ProtectedServiceKey,
+): Promise<void> {
+  if (serviceKey === "special_lookup") {
+    await openSpecialLookupHome(env, chatId, telegramUserId);
+    return;
+  }
+  const personalizationEnabled = await ensurePersonalizationFeatureEnabled(
+    env,
+    chatId,
+    telegramUserId,
+  );
+  if (!personalizationEnabled) return;
+  await clearPersonalizationFlow(env.DB, telegramUserId);
+  await showPersonalDashboard(env, chatId, telegramUserId);
+}
+
+async function handleServicePasswordTextFlow(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+  text: string,
+): Promise<boolean> {
+  const flow = await getServicePasswordFlow(env.DB, telegramUserId);
+  if (!flow || flow.chat_id !== chatId) return false;
+  if (text === CANCEL_BUTTON) {
+    await clearServicePasswordFlow(env.DB, telegramUserId);
+    await sendMessage(
+      env,
+      chatId,
+      "ورود رمز لغو شد.",
+      mainMenuFor(env, telegramUserId),
+    );
+    return true;
+  }
+  const setting = await getServicePasswordSetting(env.DB, flow.service_key);
+  if (setting.is_enabled !== 1) {
+    await clearServicePasswordFlow(env.DB, telegramUserId);
+    await openProtectedServiceAfterAuthorization(
+      env,
+      chatId,
+      telegramUserId,
+      flow.service_key,
+    );
+    return true;
+  }
+  const lockedUntil = await getServicePasswordLock(
+    env.DB,
+    telegramUserId,
+    flow.service_key,
+  );
+  const lockMinutes = activeLockMinutes(lockedUntil);
+  if (lockMinutes > 0) {
+    await clearServicePasswordFlow(env.DB, telegramUserId);
+    await sendMessage(
+      env,
+      chatId,
+      `ورود موقتاً قفل است. حدود ${toPersianDigits(lockMinutes)} دقیقه دیگر دوباره امتحان کنید.`,
+      mainMenuFor(env, telegramUserId),
+    );
+    return true;
+  }
+  const valid = await verifyServicePassword(
+    setting,
+    text,
+    legacyServicePassword(env),
+  );
+  if (valid) {
+    await authorizeServicePassword(env.DB, telegramUserId, setting);
+    await clearServicePasswordFlow(env.DB, telegramUserId);
+    await sendMessage(
+      env,
+      chatId,
+      `✅ دسترسی «${escapeHtml(servicePasswordLabel(flow.service_key))}» فعال شد.`,
+    );
+    await openProtectedServiceAfterAuthorization(
+      env,
+      chatId,
+      telegramUserId,
+      flow.service_key,
+    );
+    return true;
+  }
+  const failure = await recordServicePasswordFailure(
+    env.DB,
+    telegramUserId,
+    flow.service_key,
+  );
+  if (failure.lockedUntil) {
+    await clearServicePasswordFlow(env.DB, telegramUserId);
+    await sendMessage(
+      env,
+      chatId,
+      `رمز نادرست بود. پس از ${toPersianDigits(PASSWORD_WINDOW_MINUTES)} دقیقه می‌توانید دوباره تلاش کنید.`,
+      mainMenuFor(env, telegramUserId),
+    );
+    return true;
+  }
+  const remaining = Math.max(0, 5 - failure.attempts);
+  await sendMessage(
+    env,
+    chatId,
+    `رمز نادرست است. ${toPersianDigits(remaining)} تلاش دیگر در این بازه باقی مانده است.`,
+  );
+  return true;
 }
 
 async function openPersonalOutage(
@@ -3809,7 +3978,12 @@ async function openPersonalOutage(
     return;
   }
 
-  const authorized = await ensureAuthorizedUser(env, chatId, telegramUserId);
+  const authorized = await ensureProtectedServiceAccess(
+    env,
+    chatId,
+    telegramUserId,
+    "personal_outage",
+  );
   if (!authorized) {
     return;
   }
@@ -3976,6 +4150,202 @@ async function openAdminFeatureControls(
     ].join("\n"),
     { inline_keyboard: rows },
   );
+}
+
+function passwordAuditActionLabel(actionType: string): string {
+  if (actionType === "enable") return "فعال‌سازی رمز";
+  if (actionType === "disable") return "غیرفعال‌سازی رمز";
+  if (actionType === "change_password") return "تغییر رمز";
+  return actionType || "تغییر";
+}
+
+function servicePasswordSourceLabel(
+  setting: ServicePasswordSetting,
+  legacyPassword: string,
+): string {
+  if (setting.password_hash && setting.password_salt) {
+    return "ذخیره امن در D1";
+  }
+  if (setting.uses_legacy_env === 1 && legacyPassword.trim()) {
+    return "رمز قدیمی محیط Worker";
+  }
+  return "تنظیم نشده";
+}
+
+async function openAdminPasswords(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+): Promise<void> {
+  if (!isAdmin(env, telegramUserId)) {
+    await sendMessage(env, chatId, "دسترسی مدیریت برای این حساب فعال نیست.");
+    return;
+  }
+
+  const [settings, audits] = await Promise.all([
+    listServicePasswordSettings(env.DB),
+    listAdminPasswordAudit(env.DB, 8),
+  ]);
+  const legacyPassword = env.PERSONALIZATION_PASSWORD?.trim() ?? "";
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = settings.map(
+    (setting) => [
+      {
+        text: `${setting.service_key === "special_lookup" ? "🧾" : "⚡"} ${servicePasswordLabel(setting.service_key)}: ${setting.is_enabled === 1 ? "🔐 فعال" : "🔓 غیرفعال"}`,
+        callback_data: `${ADMIN_PASSWORD_SERVICE_PREFIX}${servicePasswordCode(setting.service_key)}`,
+      },
+    ],
+  );
+  rows.push([{ text: "🔄 تازه‌سازی", callback_data: ADMIN_PASSWORDS_CALLBACK }]);
+  rows.push([{ text: "⬅️ پنل مدیریت", callback_data: ADMIN_HOME_CALLBACK }]);
+  rows.push([{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }]);
+
+  const statusLines = settings.map((setting) => {
+    const configured = servicePasswordConfigured(setting, legacyPassword);
+    return [
+      `${setting.service_key === "special_lookup" ? "🧾" : "⚡"} <b>${servicePasswordLabel(setting.service_key)}</b>`,
+      `• الزام رمز: ${setting.is_enabled === 1 ? "✅ فعال" : "⛔ غیرفعال"}`,
+      `• منبع رمز: ${escapeHtml(servicePasswordSourceLabel(setting, legacyPassword))}`,
+      `• نسخه رمز: ${toPersianDigits(setting.password_version)}`,
+      `• آمادگی: ${configured ? "✅ رمز قابل استفاده است" : "⚠️ رمز تنظیم نشده است"}`,
+    ].join("\n");
+  });
+  const auditLines = audits.length > 0
+    ? audits.map((audit) =>
+        `• ${escapeHtml(servicePasswordLabel(audit.service_key))} — ${escapeHtml(passwordAuditActionLabel(audit.action_type))} — ${escapeHtml(formatTehranDateTime(audit.created_at))}`,
+      )
+    : ["هنوز تغییری ثبت نشده است."];
+
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "🔐 <b>مدیریت رمزها</b>",
+      "",
+      "رمز «قبض من» و «خاموشی من» مستقل هستند. متن رمز هیچ‌وقت در پنل نمایش داده یا در دیتابیس به‌صورت قابل‌بازیابی ذخیره نمی‌شود.",
+      "",
+      ...statusLines,
+      "",
+      "تغییر رمز، دسترسی‌های تأییدشده قبلی همان سرویس را لغو می‌کند. غیرفعال‌کردن رمز، داده کاربران را حذف نمی‌کند.",
+      "",
+      "<b>آخرین تغییرات:</b>",
+      ...auditLines,
+    ].join("\n\n"),
+    { inline_keyboard: rows },
+  );
+}
+
+async function openAdminPasswordService(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+  serviceKey: ProtectedServiceKey,
+): Promise<void> {
+  if (!isAdmin(env, telegramUserId)) {
+    await sendMessage(env, chatId, "دسترسی مدیریت برای این حساب فعال نیست.");
+    return;
+  }
+  const setting = await getServicePasswordSetting(env.DB, serviceKey);
+  const legacyPassword = env.PERSONALIZATION_PASSWORD?.trim() ?? "";
+  const configured = servicePasswordConfigured(setting, legacyPassword);
+  const code = servicePasswordCode(serviceKey);
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = [
+    [
+      {
+        text: setting.is_enabled === 1
+          ? "🔓 غیرفعال‌کردن الزام رمز"
+          : "🔐 فعال‌کردن الزام رمز",
+        callback_data: `${ADMIN_PASSWORD_TOGGLE_PREFIX}${code}`,
+      },
+    ],
+    [
+      {
+        text: "✏️ تعیین یا تغییر رمز",
+        callback_data: `${ADMIN_PASSWORD_CHANGE_PREFIX}${code}`,
+      },
+    ],
+    [{ text: "⬅️ مدیریت رمزها", callback_data: ADMIN_PASSWORDS_CALLBACK }],
+    [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+  ];
+  await sendMessage(
+    env,
+    chatId,
+    [
+      `🔐 <b>رمز ${escapeHtml(servicePasswordLabel(serviceKey))}</b>`,
+      "",
+      `وضعیت الزام رمز: ${setting.is_enabled === 1 ? "✅ فعال" : "⛔ غیرفعال"}`,
+      `منبع رمز: ${escapeHtml(servicePasswordSourceLabel(setting, legacyPassword))}`,
+      `نسخه رمز: ${toPersianDigits(setting.password_version)}`,
+      `آمادگی: ${configured ? "✅ قابل استفاده" : "⚠️ رمز تنظیم نشده"}`,
+      "",
+      "رمز فعلی نمایش داده نمی‌شود. برای تغییر، رمز جدید را دو بار وارد می‌کنید.",
+      "با تغییر رمز، کاربران همان سرویس باید دوباره رمز جدید را وارد کنند.",
+    ].join("\n"),
+    { inline_keyboard: rows },
+  );
+}
+
+async function handleAdminPasswordTextFlow(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+  text: string,
+): Promise<boolean> {
+  const flow = await getAdminPasswordChangeFlow(env.DB, telegramUserId);
+  if (!flow || flow.chat_id !== chatId) return false;
+  if (text === CANCEL_BUTTON) {
+    await clearAdminPasswordChangeFlow(env.DB, telegramUserId);
+    await sendMessage(env, chatId, "تغییر رمز لغو شد.", adminMenuKeyboard());
+    return true;
+  }
+  if (flow.state === "awaiting_first") {
+    if (text.length < 4 || text.length > 128) {
+      await sendMessage(env, chatId, "رمز باید بین ۴ تا ۱۲۸ نویسه باشد.");
+      return true;
+    }
+    await storeAdminPasswordConfirmation(env.DB, telegramUserId, text);
+    await sendMessage(
+      env,
+      chatId,
+      `رمز جدید «${escapeHtml(servicePasswordLabel(flow.service_key))}» را یک بار دیگر برای تأیید ارسال کنید.`,
+      {
+        keyboard: [[{ text: CANCEL_BUTTON }]],
+        resize_keyboard: true,
+        is_persistent: true,
+      },
+    );
+    return true;
+  }
+  const matches = await confirmAdminPasswordMatches(flow, text);
+  if (!matches) {
+    await clearAdminPasswordChangeFlow(env.DB, telegramUserId);
+    await sendMessage(
+      env,
+      chatId,
+      "دو رمز یکسان نبودند. عملیات لغو شد و هیچ تغییری ذخیره نشد.",
+      adminMenuKeyboard(),
+    );
+    return true;
+  }
+  await changeServicePassword(
+    env.DB,
+    flow.service_key,
+    text,
+    telegramUserId,
+  );
+  await clearAdminPasswordChangeFlow(env.DB, telegramUserId);
+  await sendMessage(
+    env,
+    chatId,
+    `✅ رمز «${escapeHtml(servicePasswordLabel(flow.service_key))}» تغییر کرد. دسترسی‌های قبلی این سرویس لغو شدند.`,
+    adminMenuKeyboard(),
+  );
+  await openAdminPasswordService(
+    env,
+    chatId,
+    telegramUserId,
+    flow.service_key,
+  );
+  return true;
 }
 
 function userOverrideButtons(
@@ -4894,66 +5264,27 @@ async function handlePersonalizationFlow(
   }
 
   if (flow.state === PERSONALIZATION_FLOW_PASSWORD) {
-    const user = await getTelegramUser(env.DB, telegramUserId);
-    const lockMinutes = activeLockMinutes(user?.locked_until ?? null);
-    if (lockMinutes > 0) {
-      await clearPersonalizationFlow(env.DB, telegramUserId);
-      await sendMessage(
-        env,
-        chatId,
-        `ورود موقتاً قفل است. حدود ${toPersianDigits(lockMinutes)} دقیقه دیگر دوباره امتحان کنید.`,
-        mainMenuFor(env, telegramUserId),
-      );
-      return true;
-    }
-    const expectedPassword = env.PERSONALIZATION_PASSWORD?.trim() ?? "";
-    if (expectedPassword && secureTextEquals(text, expectedPassword)) {
-      await authorizeTelegramUser(env.DB, telegramUserId);
-      await clearPersonalizationFlow(env.DB, telegramUserId);
-      const personalizationEnabled =
-        await isFeatureEnabledForUser(
-          env.DB,
-          telegramUserId,
-          "personalization",
-        );
-      if (personalizationEnabled) {
-        await sendMessage(env, chatId, "دسترسی «خاموشی من» فعال شد.");
-        await showPersonalDashboard(env, chatId, telegramUserId);
-      } else {
-        await sendMessage(
-          env,
-          chatId,
-          [
-            "✅ دسترسی حساب تأیید شد.",
-            "",
-            "شخصی‌سازی فعلاً برای این حساب غیرفعال است. برای ادامه، گزینه موردنظر را دوباره از منوی اصلی انتخاب کنید.",
-          ].join("\n"),
-          mainMenuFor(env, telegramUserId),
-        );
-      }
-      return true;
-    }
-    const failure = await recordPasswordFailure(env.DB, telegramUserId);
-    if (failure.lockedUntil) {
-      await clearPersonalizationFlow(env.DB, telegramUserId);
-      await sendMessage(
-        env,
-        chatId,
-        `رمز نادرست بود. پس از ${toPersianDigits(PASSWORD_WINDOW_MINUTES)} دقیقه می‌توانید دوباره تلاش کنید.`,
-        mainMenuFor(env, telegramUserId),
-      );
-      return true;
-    }
-    const remaining = Math.max(0, 5 - failure.attempts);
-    await sendMessage(
+    await clearPersonalizationFlow(env.DB, telegramUserId);
+    await setServicePasswordFlow(
+      env.DB,
+      telegramUserId,
+      chatId,
+      "personal_outage",
+    );
+    return handleServicePasswordTextFlow(
       env,
       chatId,
-      `رمز نادرست است. ${toPersianDigits(remaining)} تلاش دیگر در این بازه باقی مانده است.`,
+      telegramUserId,
+      text,
     );
-    return true;
   }
 
-  const authorized = await ensureAuthorizedUser(env, chatId, telegramUserId);
+  const authorized = await ensureProtectedServiceAccess(
+    env,
+    chatId,
+    telegramUserId,
+    "personal_outage",
+  );
   if (!authorized) {
     return true;
   }
@@ -5294,6 +5625,8 @@ async function handleCallbackQuery(
   if (data === MAIN_MENU_CALLBACK) {
     if (telegramUserId) {
       await clearAdminFlow(env.DB, telegramUserId);
+      await clearAdminPasswordChangeFlow(env.DB, telegramUserId);
+      await clearServicePasswordFlow(env.DB, telegramUserId);
       await clearPersonalizationFlow(env.DB, telegramUserId);
       await clearSpecialLookupFlow(env.DB, telegramUserId);
       await clearSupportFlow(env.DB, telegramUserId);
@@ -5326,7 +5659,11 @@ async function handleCallbackQuery(
     data === ADMIN_DISCOVER_ALL_CALLBACK ||
     data === ADMIN_SPECIAL_CALLBACK ||
     data === ADMIN_FEATURES_CALLBACK ||
+    data === ADMIN_PASSWORDS_CALLBACK ||
     data === ADMIN_REGIONS_CALLBACK ||
+    data.startsWith(ADMIN_PASSWORD_SERVICE_PREFIX) ||
+    data.startsWith(ADMIN_PASSWORD_TOGGLE_PREFIX) ||
+    data.startsWith(ADMIN_PASSWORD_CHANGE_PREFIX) ||
     data.startsWith(ADMIN_FEATURE_GLOBAL_TOGGLE_PREFIX) ||
     data.startsWith(ADMIN_FEATURE_USER_SET_PREFIX) ||
     data.startsWith(ADMIN_FEATURE_USER_PREFIX) ||
@@ -5403,6 +5740,95 @@ async function handleCallbackQuery(
     if (data === ADMIN_FEATURES_CALLBACK) {
       await answerCallbackQuery(env, callbackQuery.id, "تنظیم قابلیت‌ها");
       await openAdminFeatureControls(env, chatId, telegramUserId);
+      return;
+    }
+    if (data === ADMIN_PASSWORDS_CALLBACK) {
+      await clearAdminPasswordChangeFlow(env.DB, telegramUserId);
+      await answerCallbackQuery(env, callbackQuery.id, "مدیریت رمزها");
+      await openAdminPasswords(env, chatId, telegramUserId);
+      return;
+    }
+    if (data.startsWith(ADMIN_PASSWORD_SERVICE_PREFIX)) {
+      const code = data.slice(ADMIN_PASSWORD_SERVICE_PREFIX.length);
+      const serviceKey = servicePasswordKeyFromCode(code);
+      if (!serviceKey) {
+        await answerCallbackQuery(env, callbackQuery.id, "شناسه سرویس نامعتبر است.", true);
+        return;
+      }
+      await clearAdminPasswordChangeFlow(env.DB, telegramUserId);
+      await answerCallbackQuery(
+        env,
+        callbackQuery.id,
+        `رمز ${servicePasswordLabel(serviceKey)}`,
+      );
+      await openAdminPasswordService(env, chatId, telegramUserId, serviceKey);
+      return;
+    }
+    if (data.startsWith(ADMIN_PASSWORD_TOGGLE_PREFIX)) {
+      const code = data.slice(ADMIN_PASSWORD_TOGGLE_PREFIX.length);
+      const serviceKey = servicePasswordKeyFromCode(code);
+      if (!serviceKey) {
+        await answerCallbackQuery(env, callbackQuery.id, "شناسه سرویس نامعتبر است.", true);
+        return;
+      }
+      const setting = await getServicePasswordSetting(env.DB, serviceKey);
+      const nextEnabled = setting.is_enabled !== 1;
+      if (
+        nextEnabled &&
+        !servicePasswordConfigured(setting, legacyServicePassword(env))
+      ) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "ابتدا برای این سرویس رمز تعیین کنید.",
+          true,
+        );
+        return;
+      }
+      await setServicePasswordEnabled(
+        env.DB,
+        serviceKey,
+        nextEnabled,
+        telegramUserId,
+      );
+      await answerCallbackQuery(
+        env,
+        callbackQuery.id,
+        `الزام رمز ${servicePasswordLabel(serviceKey)} ${nextEnabled ? "فعال" : "غیرفعال"} شد.`,
+      );
+      await openAdminPasswordService(env, chatId, telegramUserId, serviceKey);
+      return;
+    }
+    if (data.startsWith(ADMIN_PASSWORD_CHANGE_PREFIX)) {
+      const code = data.slice(ADMIN_PASSWORD_CHANGE_PREFIX.length);
+      const serviceKey = servicePasswordKeyFromCode(code);
+      if (!serviceKey) {
+        await answerCallbackQuery(env, callbackQuery.id, "شناسه سرویس نامعتبر است.", true);
+        return;
+      }
+      await clearAdminFlow(env.DB, telegramUserId);
+      await startAdminPasswordChangeFlow(
+        env.DB,
+        telegramUserId,
+        chatId,
+        serviceKey,
+      );
+      await answerCallbackQuery(env, callbackQuery.id, "رمز جدید را ارسال کنید.");
+      await sendMessage(
+        env,
+        chatId,
+        [
+          `🔐 <b>تغییر رمز ${escapeHtml(servicePasswordLabel(serviceKey))}</b>`,
+          "",
+          "رمز جدید را ارسال کنید. رمز باید بین ۴ تا ۱۲۸ نویسه باشد.",
+          "پس از آن، برای جلوگیری از اشتباه باید همان رمز را دوباره بفرستید.",
+        ].join("\n"),
+        {
+          keyboard: [[{ text: CANCEL_BUTTON }]],
+          resize_keyboard: true,
+          is_persistent: true,
+        },
+      );
       return;
     }
     if (data === ADMIN_REGIONS_CALLBACK) {
@@ -6576,8 +7002,14 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
     data.startsWith(SPECIAL_REMINDER_PREFIX) ||
     data.startsWith(SPECIAL_REMINDER_SET_PREFIX);
   if (specialAction) {
-    const authorized = await ensureAuthorizedUser(env, chatId, telegramUserId);
+    const authorized = await ensureProtectedServiceAccess(
+      env,
+      chatId,
+      telegramUserId,
+      "special_lookup",
+    );
     if (!authorized) {
+      await clearSpecialLookupFlow(env.DB, telegramUserId);
       await answerCallbackQuery(env, callbackQuery.id);
       return;
     }
@@ -6893,8 +7325,14 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
     return;
   }
 
-  const authorized = await ensureAuthorizedUser(env, chatId, telegramUserId);
+  const authorized = await ensureProtectedServiceAccess(
+    env,
+    chatId,
+    telegramUserId,
+    "personal_outage",
+  );
   if (!authorized) {
+    await clearPersonalizationFlow(env.DB, telegramUserId);
     await answerCallbackQuery(env, callbackQuery.id);
     return;
   }
@@ -6984,6 +7422,8 @@ async function handleTextMessage(
     if (telegramUserId) {
       await clearPersonalizationFlow(env.DB, telegramUserId);
       await clearAdminFlow(env.DB, telegramUserId);
+      await clearAdminPasswordChangeFlow(env.DB, telegramUserId);
+      await clearServicePasswordFlow(env.DB, telegramUserId);
       await clearSpecialLookupFlow(env.DB, telegramUserId);
       await clearSupportFlow(env.DB, telegramUserId);
     }
@@ -7047,6 +7487,14 @@ async function handleTextMessage(
   }
 
   if (telegramUser && telegramUserId && isAdmin(env, telegramUserId)) {
+    const passwordHandled = await handleAdminPasswordTextFlow(
+      env,
+      chatId,
+      telegramUserId,
+      text,
+    );
+    if (passwordHandled) return;
+
     const handled = await handleAdminTextFlow(
       env,
       chatId,
@@ -7057,6 +7505,14 @@ async function handleTextMessage(
   }
 
   if (telegramUser && telegramUserId) {
+    const passwordHandled = await handleServicePasswordTextFlow(
+      env,
+      chatId,
+      telegramUserId,
+      text,
+    );
+    if (passwordHandled) return;
+
     const specialHandled = await handleSpecialLookupTextFlow(
       env,
       chatId,
@@ -7134,6 +7590,12 @@ async function handleTextMessage(
     return;
   }
 
+  if (text === ADMIN_PASSWORDS_BUTTON) {
+    if (!telegramUserId) return;
+    await openAdminPasswords(env, chatId, telegramUserId);
+    return;
+  }
+
   if (text === ADMIN_REGIONS_BUTTON) {
     if (!telegramUserId) return;
     await openAdminRegions(env, chatId, telegramUserId);
@@ -7176,7 +7638,12 @@ async function handleTextMessage(
       await sendMessage(env, chatId, "قبض من فقط در گفت‌وگوی خصوصی فعال است.");
       return;
     }
-    const authorized = await ensureAuthorizedUser(env, chatId, telegramUserId);
+    const authorized = await ensureProtectedServiceAccess(
+      env,
+      chatId,
+      telegramUserId,
+      "special_lookup",
+    );
     if (!authorized) return;
     await openSpecialLookupHome(env, chatId, telegramUserId);
     return;

@@ -51,6 +51,7 @@ export const ADMIN_CITIES_BUTTON = "🏙 مدیریت شهرها";
 export const ADMIN_UPDATES_BUTTON = "🔄 مرکز بروزرسانی";
 export const ADMIN_SPECIAL_REQUESTS_BUTTON = "🧾 درخواست‌های قبض من";
 export const ADMIN_FEATURE_CONTROLS_BUTTON = "⚙️ تنظیم قابلیت‌ها";
+export const ADMIN_PASSWORDS_BUTTON = "🔐 مدیریت رمزها";
 export const ADMIN_REGIONS_BUTTON = "🗺 کاتالوگ مناطق";
 export const ADMIN_ADD_CITY_BUTTON = "➕ افزودن شهر";
 export const ADMIN_AUTO_SOURCE_BUTTON = "🔎 کشف خودکار شماره‌ها";
@@ -108,6 +109,7 @@ export function adminMenuKeyboard(): ReplyKeyboardMarkup {
       [{ text: ADMIN_UPDATES_BUTTON }],
       [{ text: ADMIN_SPECIAL_REQUESTS_BUTTON }],
       [{ text: ADMIN_FEATURE_CONTROLS_BUTTON }],
+      [{ text: ADMIN_PASSWORDS_BUTTON }],
       [{ text: ADMIN_REGIONS_BUTTON }],
       [{ text: MAIN_MENU_BUTTON }],
     ],

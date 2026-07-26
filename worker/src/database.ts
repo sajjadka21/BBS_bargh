@@ -1023,6 +1023,19 @@ export async function revokeTelegramUser(
     )
     .bind(now, telegramUserId)
     .run();
+  await db.batch([
+    db.prepare(
+      "DELETE FROM service_password_grants " +
+        "WHERE telegram_user_id = ? AND service_key = 'personal_outage'",
+    ).bind(telegramUserId),
+    db.prepare(
+      "DELETE FROM service_password_attempts " +
+        "WHERE telegram_user_id = ? AND service_key = 'personal_outage'",
+    ).bind(telegramUserId),
+    db.prepare(
+      "DELETE FROM service_password_flows WHERE telegram_user_id = ?",
+    ).bind(telegramUserId),
+  ]);
   await clearPersonalizationFlow(db, telegramUserId);
   return (result.meta.changes ?? 0) > 0;
 }
@@ -1573,7 +1586,14 @@ export async function listAuthorizedPersonalProfilesByCity(
         "LEFT JOIN user_feature_overrides po " +
         "ON po.telegram_user_id = p.telegram_user_id " +
         "AND po.feature_key = 'personalization' " +
-        "WHERE p.city_key = ? AND u.is_authorized = 1 " +
+        "LEFT JOIN service_password_settings ps " +
+        "ON ps.service_key = 'personal_outage' " +
+        "LEFT JOIN service_password_grants pg " +
+        "ON pg.telegram_user_id = p.telegram_user_id " +
+        "AND pg.service_key = 'personal_outage' " +
+        "AND pg.password_version = COALESCE(ps.password_version, 1) " +
+        "WHERE p.city_key = ? " +
+        "AND (COALESCE(ps.is_enabled, 1) = 0 OR pg.telegram_user_id IS NOT NULL) " +
         "AND CASE COALESCE(no.override_mode, 'inherit') " +
         "WHEN 'enabled' THEN 1 WHEN 'disabled' THEN 0 " +
         "ELSE COALESCE(nc.global_enabled, 1) END = 1 " +
@@ -1704,7 +1724,14 @@ export async function listAuthorizedPersonalProfilesWithReminders(
         "LEFT JOIN user_feature_overrides po " +
         "ON po.telegram_user_id = p.telegram_user_id " +
         "AND po.feature_key = 'personalization' " +
-        "WHERE u.is_authorized = 1 AND p.reminder_minutes > 0 " +
+        "LEFT JOIN service_password_settings ps " +
+        "ON ps.service_key = 'personal_outage' " +
+        "LEFT JOIN service_password_grants pg " +
+        "ON pg.telegram_user_id = p.telegram_user_id " +
+        "AND pg.service_key = 'personal_outage' " +
+        "AND pg.password_version = COALESCE(ps.password_version, 1) " +
+        "WHERE p.reminder_minutes > 0 " +
+        "AND (COALESCE(ps.is_enabled, 1) = 0 OR pg.telegram_user_id IS NOT NULL) " +
         "AND CASE COALESCE(no.override_mode, 'inherit') " +
         "WHEN 'enabled' THEN 1 WHEN 'disabled' THEN 0 " +
         "ELSE COALESCE(nc.global_enabled, 1) END = 1 " +
