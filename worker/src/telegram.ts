@@ -155,7 +155,11 @@ import {
   upsertTelegramUser,
 } from "./database";
 import { normalizePersianText, toPersianDigits } from "./persian";
-import { getProvince, listActiveProvinces } from "./provinces";
+import {
+  getProvince,
+  listActiveProvinces,
+  saveProvince,
+} from "./provinces";
 import {
   getRegionCatalog,
   linkRegionCatalogToCity,
@@ -243,6 +247,8 @@ const ADMIN_UPDATE_STATUS_CALLBACK = "admin_update_status";
 const ADMIN_FETCH_ALL_CALLBACK = "admin_fetch_all";
 const ADMIN_FETCH_CITIES_CALLBACK = "admin_fetch_cities";
 const ADMIN_FETCH_SPECIAL_CALLBACK = "admin_fetch_special";
+const ADMIN_PROVINCE_ADD_CALLBACK = "admin_province_add";
+const ADMIN_PROVINCE_SAVE_CONFIRM_CALLBACK = "admin_province_save_yes";
 const ADMIN_CITY_ADD_CALLBACK = "admin_city_add";
 const ADMIN_CITY_PROVINCE_PREFIX = "admin_city_province:";
 const ADMIN_CITY_EDIT_PREFIX = "admin_city_edit:";
@@ -4953,6 +4959,12 @@ async function openAdminCities(
   const rows: InlineKeyboardMarkup["inline_keyboard"] = [
     [
       {
+        text: "➕ افزودن استان",
+        callback_data: ADMIN_PROVINCE_ADD_CALLBACK,
+      },
+    ],
+    [
+      {
         text: "➕ افزودن شهر",
         callback_data: ADMIN_CITY_ADD_CALLBACK,
       },
@@ -4997,6 +5009,101 @@ async function openAdminCities(
       "برای بروزرسانی، کشف شناسه‌ها و مشاهده وضعیت Runner از «مرکز بروزرسانی» استفاده کنید.",
     ].join("\n"),
     { inline_keyboard: rows },
+  );
+}
+
+
+async function beginAdminAddProvince(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+): Promise<void> {
+  await clearAdminFlow(env.DB, telegramUserId);
+
+  await setAdminFlow(
+    env.DB,
+    telegramUserId,
+    chatId,
+    "awaiting_province_label",
+    null,
+    null,
+    [],
+    "province_add",
+  );
+
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "➕ <b>افزودن استان</b>",
+      "",
+      "نام فارسی استان را وارد کنید؛ مثلاً:",
+      "<code>تهران</code>",
+    ].join("\n"),
+    {
+      keyboard: [[
+        { text: CANCEL_BUTTON },
+        { text: MAIN_MENU_BUTTON },
+      ]],
+      resize_keyboard: true,
+      is_persistent: true,
+    },
+  );
+}
+
+async function showAdminProvinceSaveConfirmation(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+): Promise<void> {
+  const flow = await getAdminFlow(env.DB, telegramUserId);
+
+  if (
+    !flow ||
+    flow.mode !== "province_add" ||
+    flow.state !== "confirm_province_save" ||
+    !flow.city_key ||
+    !flow.city_label
+  ) {
+    await sendMessage(
+      env,
+      chatId,
+      "اطلاعات افزودن استان ناقص یا منقضی شده است.",
+    );
+    return;
+  }
+
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "⚠ <b>تأیید افزودن استان</b>",
+      "",
+      `<b>نام استان:</b> ${escapeHtml(flow.city_label)}`,
+      `<b>کلید استان:</b> <code>${escapeHtml(flow.city_key)}</code>`,
+      "",
+      "استان به‌صورت فعال ثبت می‌شود و بلافاصله هنگام افزودن شهر قابل انتخاب خواهد بود.",
+    ].join("\n"),
+    {
+      inline_keyboard: [
+        [
+          {
+            text: "✅ تأیید و ذخیره",
+            callback_data: ADMIN_PROVINCE_SAVE_CONFIRM_CALLBACK,
+          },
+          {
+            text: "❌ انصراف",
+            callback_data: ADMIN_CITIES_CALLBACK,
+          },
+        ],
+        [
+          {
+            text: "⌂ منوی اصلی",
+            callback_data: MAIN_MENU_CALLBACK,
+          },
+        ],
+      ],
+    },
   );
 }
 
@@ -5103,6 +5210,99 @@ async function handleAdminTextFlow(
     await sendMessage(env, chatId, "عملیات مدیریت لغو شد.", adminMenuKeyboard());
     return true;
   }
+
+  if (flow.mode === "province_add") {
+    if (flow.state === "awaiting_province_label") {
+      const label = normalizePersianText(text);
+
+      if (label.length < 2 || label.length > 50) {
+        await sendMessage(
+          env,
+          chatId,
+          "نام استان باید بین ۲ تا ۵۰ نویسه باشد.",
+        );
+        return true;
+      }
+
+      await setAdminFlow(
+        env.DB,
+        telegramUserId,
+        chatId,
+        "awaiting_province_key",
+        null,
+        label,
+        [],
+        "province_add",
+      );
+
+      await sendMessage(
+        env,
+        chatId,
+        [
+          `<b>نام استان:</b> ${escapeHtml(label)}`,
+          "",
+          "حالا یک کلید انگلیسی وارد کنید؛ مثلاً:",
+          "<code>tehran</code>",
+          "",
+          "کلید باید با حرف انگلیسی شروع شود و فقط شامل حروف انگلیسی، عدد، خط تیره یا زیرخط باشد.",
+        ].join("\n"),
+      );
+
+      return true;
+    }
+
+    if (flow.state === "awaiting_province_key") {
+      const key = text.trim().toLowerCase();
+
+      if (!/^[a-z][a-z0-9_-]{1,39}$/.test(key)) {
+        await sendMessage(
+          env,
+          chatId,
+          "کلید استان نامعتبر است. نمونه صحیح: <code>tehran</code> یا <code>east_azerbaijan</code>",
+        );
+        return true;
+      }
+
+      if (!flow.city_label) {
+        await clearAdminFlow(env.DB, telegramUserId);
+        await sendMessage(
+          env,
+          chatId,
+          "نام استان در این عملیات پیدا نشد. دوباره افزودن استان را آغاز کنید.",
+        );
+        return true;
+      }
+
+      await setAdminFlow(
+        env.DB,
+        telegramUserId,
+        chatId,
+        "confirm_province_save",
+        key,
+        flow.city_label,
+        [],
+        "province_add",
+      );
+
+      await showAdminProvinceSaveConfirmation(
+        env,
+        chatId,
+        telegramUserId,
+      );
+
+      return true;
+    }
+
+    if (flow.state === "confirm_province_save") {
+      await sendMessage(
+        env,
+        chatId,
+        "برای ذخیره یا لغو، یکی از دکمه‌های پیام تأیید را بزنید.",
+      );
+      return true;
+    }
+  }
+
   if (flow.state === "awaiting_province") {
     await sendMessage(
       env,
@@ -5750,6 +5950,8 @@ async function handleCallbackQuery(
     data === ADMIN_FETCH_ALL_CALLBACK ||
     data === ADMIN_FETCH_CITIES_CALLBACK ||
     data === ADMIN_FETCH_SPECIAL_CALLBACK ||
+    data === ADMIN_PROVINCE_ADD_CALLBACK ||
+    data === ADMIN_PROVINCE_SAVE_CONFIRM_CALLBACK ||
     data === ADMIN_CITY_ADD_CALLBACK ||
     data === ADMIN_CITY_SAVE_CONFIRM_CALLBACK ||
     data === ADMIN_CITY_DISCOVERY_CONFIRM_CALLBACK ||
@@ -6882,6 +7084,100 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
           ],
         },
       );
+      return;
+    }
+
+
+    if (data === ADMIN_PROVINCE_ADD_CALLBACK) {
+      await answerCallbackQuery(
+        env,
+        callbackQuery.id,
+        "افزودن استان",
+      );
+
+      await beginAdminAddProvince(
+        env,
+        chatId,
+        telegramUserId,
+      );
+
+      return;
+    }
+
+    if (data === ADMIN_PROVINCE_SAVE_CONFIRM_CALLBACK) {
+      const flow = await getAdminFlow(env.DB, telegramUserId);
+
+      if (
+        !flow ||
+        flow.mode !== "province_add" ||
+        flow.state !== "confirm_province_save" ||
+        !flow.city_key ||
+        !flow.city_label
+      ) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "اطلاعات افزودن استان منقضی شده است.",
+          true,
+        );
+        return;
+      }
+
+      try {
+        const province = await saveProvince(
+          env.DB,
+          flow.city_key,
+          flow.city_label,
+        );
+
+        await clearAdminFlow(env.DB, telegramUserId);
+
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "استان ذخیره شد.",
+        );
+
+        await sendMessage(
+          env,
+          chatId,
+          `✅ استان <b>${escapeHtml(province.label)}</b> با کلید <code>${escapeHtml(province.key)}</code> ثبت و فعال شد.`,
+          adminMenuKeyboard(),
+        );
+
+        await openAdminCities(
+          env,
+          chatId,
+          telegramUserId,
+        );
+      } catch (error) {
+        const detail =
+          error instanceof Error
+            ? error.message
+            : "ذخیره استان ناموفق بود.";
+
+        await clearAdminFlow(env.DB, telegramUserId);
+
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "ذخیره استان ناموفق بود.",
+          true,
+        );
+
+        await sendMessage(
+          env,
+          chatId,
+          `⚠ ${escapeHtml(detail)}`,
+        );
+
+        await beginAdminAddProvince(
+          env,
+          chatId,
+          telegramUserId,
+        );
+      }
+
       return;
     }
 
