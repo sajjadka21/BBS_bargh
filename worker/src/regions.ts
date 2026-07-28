@@ -13,6 +13,8 @@ export interface ProviderRegionObservation {
   province: string;
   county: string;
   region: string;
+  company_code: string;
+  location_code: string;
   source: string;
   evidence: string;
 }
@@ -125,28 +127,35 @@ async function sha256(value: string): Promise<string> {
 }
 
 async function regionIdentity(
-  province: string,
-  county: string,
+  providerRegion: ProviderRegionObservation,
 ): Promise<{
   regionId: string;
   regionKey: string;
   provinceLabel: string;
   countyLabel: string;
 } | null> {
-  const provinceLabel = cleanRegionLabel(province);
-  const countyLabel = cleanRegionLabel(county);
+  const provinceLabel = cleanRegionLabel(providerRegion.province);
+  const countyLabel = cleanRegionLabel(providerRegion.county);
   const provinceKey = normalizedRegionPart(provinceLabel);
   const countyKey = normalizedRegionPart(countyLabel);
+  const companyCode = cleanRegionLabel(providerRegion.company_code)
+    .replace(/[^0-9A-Za-z_-]+/g, "");
+  const locationCode = cleanRegionLabel(providerRegion.location_code)
+    .replace(/[^0-9A-Za-z_-]+/g, "");
 
-  // Provider output can contain only a distribution region/company
-  // without a trustworthy province or county.
+  // A catalog item must have the direct city/area label returned by the
+  // provider. A distribution-company label alone is not a city/area.
   if (countyKey.length < 2) {
     return null;
   }
 
-  const regionKey = provinceKey.length >= 2
-    ? `${provinceKey}\u001f${countyKey}`
-    : `\u001f${countyKey}`;
+  // Stable provider codes are the primary identity. Labels remain editable
+  // presentation data and may change without creating a duplicate region.
+  const regionKey = companyCode && locationCode
+    ? `bargheman\u001f${companyCode}\u001f${locationCode}`
+    : provinceKey.length >= 2
+      ? `${provinceKey}\u001f${countyKey}`
+      : `\u001f${countyKey}`;
   const digest = await sha256(regionKey);
   return {
     regionId: digest.slice(0, 24),
@@ -162,10 +171,12 @@ async function ensureRegion(
   seenAt: string,
 ): Promise<RegionCatalogRecord | null> {
   const province = cleanRegionLabel(providerRegion.province);
-  const county = cleanRegionLabel(
-    providerRegion.county || providerRegion.region,
-  );
-  const identity = await regionIdentity(province, county);
+  const county = cleanRegionLabel(providerRegion.county);
+  const identity = await regionIdentity({
+    ...providerRegion,
+    province,
+    county,
+  });
   if (!identity) return null;
 
   await db.prepare(
@@ -209,6 +220,8 @@ export async function recordRegionFetchObservation(
   const province = cleanRegionLabel(providerRegion.province);
   const county = cleanRegionLabel(providerRegion.county);
   const regionLabel = cleanRegionLabel(providerRegion.region);
+  const companyCode = cleanRegionLabel(providerRegion.company_code);
+  const locationCode = cleanRegionLabel(providerRegion.location_code);
   const source = cleanRegionLabel(providerRegion.source);
   const evidence = providerRegion.evidence.slice(0, 4000);
 
@@ -227,7 +240,15 @@ export async function recordRegionFetchObservation(
 
   const region = await ensureRegion(
     db,
-    { province, county, region: regionLabel, source, evidence },
+    {
+      province,
+      county,
+      region: regionLabel,
+      company_code: companyCode,
+      location_code: locationCode,
+      source,
+      evidence,
+    },
     fetchedAt,
   );
   if (!region) return null;
@@ -315,6 +336,12 @@ export async function recordRegionFetchObservation(
       "WHERE l.region_id = region_catalog.region_id) " +
       "AND NOT EXISTS (SELECT 1 FROM region_outage_observations o " +
       "WHERE o.region_id = region_catalog.region_id)",
+  ).run();
+  await db.prepare(
+    "DELETE FROM region_catalog WHERE status = 'observed' " +
+      "AND region_source = 'provider_output' " +
+      "AND NOT EXISTS (SELECT 1 FROM region_bill_links l " +
+      "WHERE l.region_id = region_catalog.region_id)",
   ).run();
   return getRegionCatalog(db, region.region_id);
 }

@@ -201,12 +201,22 @@ interface RawSpecialResult {
 
 function normalizeProviderRegion(value: unknown): ProviderRegionObservation {
   if (!value || typeof value !== "object") {
-    return { province: "", county: "", region: "", source: "", evidence: "" };
+    return {
+      province: "",
+      county: "",
+      region: "",
+      company_code: "",
+      location_code: "",
+      source: "",
+      evidence: "",
+    };
   }
   const raw = value as {
     province?: unknown;
     county?: unknown;
     region?: unknown;
+    company_code?: unknown;
+    location_code?: unknown;
     source?: unknown;
     evidence?: unknown;
   };
@@ -220,6 +230,8 @@ function normalizeProviderRegion(value: unknown): ProviderRegionObservation {
     province: cleanText(raw.province, 80),
     county: cleanText(raw.county, 80),
     region: cleanText(raw.region, 80),
+    company_code: cleanText(raw.company_code, 80),
+    location_code: cleanText(raw.location_code, 80),
     source: cleanText(raw.source, 80),
     evidence,
   };

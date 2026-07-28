@@ -19,6 +19,7 @@ import requests
 API_BASE = "https://uiapi2.saapa.ir"
 GET_BILLS_PATH = "/api/ebills/GetBills"
 ADD_BILL_PATH = "/api/ebills/AddBill"
+POWER_BILL_PATH = "/api/ebills/GetPowerBillData"
 PLANNED_PATH = "/api/ebills/PlannedBlackoutsReport"
 TEHRAN = ZoneInfo("Asia/Tehran")
 DIGIT_TRANSLATION = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -277,6 +278,121 @@ def provider_region_metadata(record: dict[str, Any]) -> dict[str, object]:
     }
 
 
+def first_scalar_for_keys(
+    value: object,
+    aliases: set[str],
+) -> tuple[str, str, object] | None:
+    for path, key, raw_value in scalar_items_with_paths(value):
+        if normalize_key(key) in aliases:
+            return path, key, raw_value
+    return None
+
+
+def suggested_province_from_company(value: object) -> str:
+    label = clean_text(value)
+    if not label:
+        return ""
+
+    normalized = label
+    normalized = re.sub(
+        r"^(?:شرکت\s+)?(?:توزیع\s+)?(?:نیروی\s+)?برق\s+",
+        "",
+        normalized,
+    ).strip()
+    normalized = re.sub(r"^استان\s+", "", normalized).strip()
+
+    aliases = {
+        "تهران بزرگ": "تهران",
+        "تهران بزرگ استان تهران": "تهران",
+        "مرکزی": "مرکزی",
+    }
+    if normalized in aliases:
+        return aliases[normalized]
+
+    normalized = re.sub(r"\s+بزرگ$", "", normalized).strip()
+    return normalized[:80]
+
+
+def provider_location_metadata(
+    bill_record: dict[str, Any],
+    power_body: object,
+) -> dict[str, object]:
+    fallback = provider_region_metadata(bill_record)
+
+    company_item = first_scalar_for_keys(
+        power_body,
+        {"companyname", "cocodetitle"},
+    )
+    company_code_item = first_scalar_for_keys(
+        power_body,
+        {"cocode"},
+    )
+    city_item = first_scalar_for_keys(
+        power_body,
+        {"city", "cityname", "citytitle"},
+    )
+    city_code_item = first_scalar_for_keys(
+        power_body,
+        {"citycode"},
+    )
+    location_status_item = first_scalar_for_keys(
+        power_body,
+        {"locationstatus"},
+    )
+
+    company_name = clean_text(company_item[2]) if company_item else ""
+    company_code = clean_text(company_code_item[2]) if company_code_item else ""
+    city = clean_text(city_item[2]) if city_item else ""
+    city_code = clean_text(city_code_item[2]) if city_code_item else ""
+    location_status = (
+        clean_text(location_status_item[2])
+        if location_status_item
+        else ""
+    )
+
+    evidence: list[dict[str, str]] = []
+    for field, item in (
+        ("company", company_item),
+        ("company_code", company_code_item),
+        ("city_or_area", city_item),
+        ("city_or_area_code", city_code_item),
+        ("location_status", location_status_item),
+    ):
+        if not item:
+            continue
+        item_path, key, raw_value = item
+        value = clean_text(raw_value)
+        if not value:
+            continue
+        evidence.append({
+            "field": field,
+            "key": key[:80],
+            "path": item_path[:220],
+            "value": value[:160],
+        })
+
+    if not city:
+        fallback["source"] = "get_power_bill_data_no_city"
+        fallback["company_code"] = company_code
+        fallback["location_code"] = city_code
+        fallback["evidence"] = [
+            *evidence,
+            *list(fallback.get("evidence", [])),
+        ][:20]
+        return fallback
+
+    provider_company = company_name or clean_text(fallback.get("region"))
+    return {
+        "province": suggested_province_from_company(provider_company),
+        "county": city[:80],
+        "region": provider_company[:80],
+        "company_code": company_code[:80],
+        "location_code": city_code[:80],
+        "source": "get_power_bill_data",
+        "evidence": evidence[:20],
+    }
+
+
 def bill_ids_in_record(record: dict[str, Any]) -> set[str]:
     result: set[str] = set()
     for key, value in scalar_items(record):
@@ -523,6 +639,41 @@ def fetch_bills_body(
     return response.json()
 
 
+def fetch_power_bill_body(
+    session: requests.Session,
+    headers: dict[str, str],
+    template: object,
+    bill_record: dict[str, Any],
+    bill_id: str,
+) -> object:
+    body = render_template(template, bill_record, bill_id)
+    response = session.post(
+        API_BASE + POWER_BILL_PATH,
+        headers=headers,
+        data=json.dumps(
+            body,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8"),
+        timeout=45,
+    )
+
+    if response.status_code in (401, 403):
+        raise RuntimeError(
+            f"Bargheman GetPowerBillData authorization was rejected "
+            f"with HTTP {response.status_code}."
+        )
+
+    response.raise_for_status()
+    result = response.json()
+    detail = bargheman_error_text(result)
+
+    if provider_data_is_empty(result) and detail:
+        raise RuntimeError(detail)
+
+    return result
+
+
 def bargheman_error_text(body: object) -> str:
     if not isinstance(body, dict):
         return ""
@@ -607,10 +758,15 @@ def add_bill_to_bargheman(
 def main() -> int:
     authorization = required_env("BARGHEMAN_AUTHORIZATION")
     template_text = required_env("BARGHEMAN_PLANNED_TEMPLATE")
+    power_template_text = required_env("BARGHEMAN_POWER_TEMPLATE")
     try:
         template = json.loads(template_text)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"BARGHEMAN_PLANNED_TEMPLATE is invalid JSON: {exc}") from exc
+    try:
+        power_template = json.loads(power_template_text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"BARGHEMAN_POWER_TEMPLATE is invalid JSON: {exc}") from exc
     expires = decode_jwt_exp(authorization)
     now = datetime.now(timezone.utc)
     if expires and expires <= now:
@@ -746,6 +902,31 @@ def main() -> int:
                 continue
 
         region_metadata = provider_region_metadata(record)
+        try:
+            power_body = fetch_power_bill_body(
+                session,
+                headers,
+                power_template,
+                record,
+                bill_id,
+            )
+            region_metadata = provider_location_metadata(
+                record,
+                power_body,
+            )
+        except Exception as exc:
+            fallback_evidence = list(region_metadata.get("evidence", []))
+            fallback_evidence.append({
+                "field": "power_bill_error",
+                "key": "GetPowerBillData",
+                "path": POWER_BILL_PATH,
+                "value": clean_text(exc)[:160],
+            })
+            region_metadata["source"] = "get_bills_fallback"
+            region_metadata["company_code"] = ""
+            region_metadata["location_code"] = ""
+            region_metadata["evidence"] = fallback_evidence[:20]
+
         try:
             body = render_template(template, record, bill_id)
             response = session.post(

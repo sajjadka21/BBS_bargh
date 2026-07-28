@@ -49,5 +49,6 @@ jobs:
           WORKER_SYNC_SECRET: ${{ secrets.WORKER_SYNC_SECRET }}
           BARGHEMAN_AUTHORIZATION: ${{ secrets.BARGHEMAN_AUTHORIZATION }}
           BARGHEMAN_PLANNED_TEMPLATE: ${{ secrets.BARGHEMAN_PLANNED_TEMPLATE }}
+          BARGHEMAN_POWER_TEMPLATE: ${{ secrets.BARGHEMAN_POWER_TEMPLATE }}
         run: |
           "%PYTHON_EXE%" bargheman_special_fetch.py

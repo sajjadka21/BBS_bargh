@@ -284,6 +284,9 @@ const ADMIN_REGION_LINK_PREFIX = "rcl:";
 const ADMIN_REGION_LINK_CITY_PREFIX = "rclc:";
 const ADMIN_REGION_ADD_PREFIX = "rcn:";
 const ADMIN_REGION_ADD_PROVINCE_PREFIX = "rcnp:";
+const ADMIN_REGION_CREATE_PROVINCE_PREFIX = "rcp:";
+const ADMIN_REGION_USE_NAME_PREFIX = "rcu:";
+const ADMIN_REGION_EDIT_NAME_PREFIX = "rce:";
 const ADMIN_SPECIAL_SHOW_PREFIX = "admin_special_show:";
 const ADMIN_SPECIAL_APPROVE_PREFIX = "admin_special_approve:";
 const ADMIN_SPECIAL_REJECT_PREFIX = "admin_special_reject:";
@@ -4609,6 +4612,12 @@ async function openAdminRegions(
   );
 
   rows.push([
+    {
+      text: "⚡ فچ جدید از برق‌من",
+      callback_data: ADMIN_FETCH_SPECIAL_CALLBACK,
+    },
+  ]);
+  rows.push([
     { text: "🔄 تازه‌سازی", callback_data: ADMIN_REGIONS_CALLBACK },
   ]);
   rows.push([
@@ -4628,12 +4637,14 @@ async function openAdminRegions(
           `📚 <b>کل مناطق:</b> ${toPersianDigits(regions.length)}`,
           "",
           "مناطق جدید فقط از استان و شهر/منطقه موجود در خروجی برق‌من ثبت می‌شوند؛ انتخاب کاربر هویت کاتالوگ را تعیین نمی‌کند.",
+          "برای دریافت اطلاعات تازه، «فچ جدید از برق‌من» را اجرا کنید و پس از پایان عملیات، کاتالوگ را تازه‌سازی کنید.",
           "برای مشاهده مدرک خروجی، خطای Fetch، تأیید یا اتصال به شهر روی منطقه بزنید.",
         ].join("\n")
       : [
           "🗺 <b>کاتالوگ مناطق قبض</b>",
           "",
           "هنوز منطقه قابل‌اعتمادی از خروجی برق‌من مشاهده نشده است.",
+          "برای ساخت کاتالوگ، «فچ جدید از برق‌من» را اجرا کنید و پس از پایان عملیات تازه‌سازی را بزنید.",
           "Fetch ناموفق بدون استان و شهر/منطقه در خروجی، کاتالوگ جعلی ایجاد نمی‌کند.",
         ].join("\n"),
     { inline_keyboard: rows },
@@ -4694,7 +4705,7 @@ async function openAdminRegion(
     ]);
     rows.push([
       {
-        text: "➕ افزودن شهر زیر استان",
+        text: "➕ افزودن شهر یا منطقه زیر استان",
         callback_data: `${ADMIN_REGION_ADD_PREFIX}${region.region_id}`,
       },
     ]);
@@ -4740,7 +4751,7 @@ async function openAdminRegion(
       "🗺 <b>جزئیات منطقه قبض</b>",
       "",
       `🗺 <b>استان:</b> ${escapeHtml(region.province_label)}`,
-      `🏙 <b>شهر/منطقه کاتالوگ:</b> ${escapeHtml(region.county_label)}`,
+      `📍 <b>شهر یا منطقه برق‌من:</b> ${escapeHtml(region.county_label)}`,
       `📡 <b>منبع هویت:</b> ${escapeHtml(regionSourceLabel(region.region_source))}`,
       ...(region.source_region_label
         ? [`🏢 <b>عنوان منطقه در خروجی:</b> ${escapeHtml(region.source_region_label)}`]
@@ -4821,6 +4832,110 @@ async function openAdminRegionLinkCities(
   );
 }
 
+
+async function createRegionCityOrArea(
+  env: Env,
+  chatId: string,
+  telegramUserId: string,
+  regionId: string,
+  provinceKey: string,
+  displayLabel: string,
+): Promise<void> {
+  const [region, province] = await Promise.all([
+    getRegionCatalog(env.DB, regionId),
+    getProvince(env.DB, provinceKey),
+  ]);
+  if (!region || !province || province.is_active !== 1) {
+    throw new Error("استان یا منطقه پیدا نشد.");
+  }
+
+  const label = normalizePersianText(displayLabel).slice(0, 50);
+  if (label.length < 2) {
+    throw new Error("نام نمایشی شهر یا منطقه نامعتبر است.");
+  }
+
+  const existing = await findCityByLabel(env.DB, label, provinceKey);
+  if (existing) {
+    await linkRegionCatalogToCity(
+      env.DB,
+      regionId,
+      existing.province_key,
+      existing.key,
+      telegramUserId,
+      "link_existing_during_add",
+    );
+    await sendMessage(
+      env,
+      chatId,
+      [
+        "✅ <b>منطقه به مورد موجود متصل شد</b>",
+        `🗺 <b>استان:</b> ${escapeHtml(province.label)}`,
+        `📍 <b>شهر یا منطقه:</b> ${escapeHtml(existing.label)}`,
+      ].join("\n"),
+      {
+        inline_keyboard: [
+          [
+            {
+              text: "⬅️ بازگشت به منطقه",
+              callback_data: `${ADMIN_REGION_SHOW_PREFIX}${regionId}`,
+            },
+          ],
+          [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+        ],
+      },
+    );
+    return;
+  }
+
+  const cityKey = await generateCityKey(label, provinceKey);
+  await requestCityDiscovery(
+    env.DB,
+    cityKey,
+    label,
+    provinceKey,
+  );
+  await linkRegionCatalogToCity(
+    env.DB,
+    regionId,
+    provinceKey,
+    cityKey,
+    telegramUserId,
+    label === region.county_label
+      ? "add_provider_city_or_area"
+      : "add_renamed_provider_city_or_area",
+  );
+
+  await sendMessage(
+    env,
+    chatId,
+    [
+      "✅ <b>شهر یا منطقه از کاتالوگ ساخته شد</b>",
+      `🗺 <b>استان:</b> ${escapeHtml(province.label)}`,
+      `📡 <b>نام برق‌من:</b> ${escapeHtml(region.county_label)}`,
+      `📍 <b>نام نمایشی:</b> ${escapeHtml(label)}`,
+      "",
+      "این مورد فعلاً غیرفعال و در انتظار کشف منابع است؛ بنابراین خودکار در منوی عمومی نمایش داده نمی‌شود.",
+    ].join("\n"),
+    {
+      inline_keyboard: [
+        [
+          {
+            text: "🔎 کشف منابع الان",
+            callback_data: ADMIN_DISCOVER_PENDING_CALLBACK,
+          },
+        ],
+        [
+          {
+            text: "⬅️ بازگشت به منطقه",
+            callback_data: `${ADMIN_REGION_SHOW_PREFIX}${regionId}`,
+          },
+        ],
+        [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
+      ],
+    },
+  );
+}
+
 async function openAdminRegionAddProvince(
   env: Env,
   chatId: string,
@@ -4836,15 +4951,38 @@ async function openAdminRegionAddProvince(
     return;
   }
 
-  const rows: InlineKeyboardMarkup["inline_keyboard"] = provinces.map(
+  const suggestionIdentity = normalizePersianText(region.province_label)
+    .replace(/\s+/g, "");
+  const suggested = provinces.find(
+    (province) =>
+      normalizePersianText(province.label).replace(/\s+/g, "") ===
+      suggestionIdentity,
+  );
+  const ordered = [
+    ...(suggested ? [suggested] : []),
+    ...provinces.filter((province) => province.key !== suggested?.key),
+  ];
+
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = ordered.map(
     (province) => [
       {
-        text: `🗺 ${province.label}`,
+        text: `${province.key === suggested?.key ? "✅" : "🗺"} ${province.label}`,
         callback_data:
           `${ADMIN_REGION_ADD_PROVINCE_PREFIX}${region.region_id}:${province.key}`,
       },
     ],
   );
+
+  if (!suggested && region.province_label) {
+    rows.unshift([
+      {
+        text: `➕ ایجاد استان «${region.province_label.slice(0, 28)}»`,
+        callback_data:
+          `${ADMIN_REGION_CREATE_PROVINCE_PREFIX}${region.region_id}`,
+      },
+    ]);
+  }
+
   rows.push([
     {
       text: "⬅️ بازگشت به منطقه",
@@ -4857,12 +4995,16 @@ async function openAdminRegionAddProvince(
     env,
     chatId,
     [
-      "➕ <b>افزودن شهر از منطقه مشاهده‌شده</b>",
+      "➕ <b>افزودن شهر یا منطقه از خروجی برق‌من</b>",
       "",
-      `نام پیشنهادی شهر: <b>${escapeHtml(region.county_label)}</b>`,
-      "استان مقصد را انتخاب کنید.",
+      `🏢 <b>شرکت/منطقه برق:</b> ${escapeHtml(region.source_region_label || "ثبت نشده")}`,
+      `📍 <b>شهر یا منطقه برق‌من:</b> ${escapeHtml(region.county_label)}`,
+      `🗺 <b>استان پیشنهادی:</b> ${escapeHtml(region.province_label || "تشخیص داده نشد")}`,
       "",
-      "شهر ابتدا غیرفعال و در وضعیت «در انتظار کشف منابع» ساخته می‌شود؛ بنابراین خودکار در منوی عمومی نمایش داده نخواهد شد.",
+      suggested
+        ? "استان پیشنهادی موجود است و در ابتدای فهرست قرار گرفته است."
+        : "استان پیشنهادی هنوز ثبت نشده؛ می‌توانید آن را ایجاد یا استان دیگری را انتخاب کنید.",
+      "بعد از انتخاب استان، امکان استفاده از همین نام یا واردکردن نام نمایشی دیگر را دارید.",
     ].join("\n"),
     { inline_keyboard: rows },
   );
@@ -5060,7 +5202,8 @@ async function showAdminProvinceSaveConfirmation(
 
   if (
     !flow ||
-    flow.mode !== "province_add" ||
+    (flow.mode !== "province_add" &&
+      !flow.mode?.startsWith("province_add_region:")) ||
     flow.state !== "confirm_province_save" ||
     !flow.city_key ||
     !flow.city_label
@@ -5211,7 +5354,56 @@ async function handleAdminTextFlow(
     return true;
   }
 
-  if (flow.mode === "province_add") {
+
+  if (flow.mode === "region_city_add") {
+    if (flow.state === "confirm_region_city_label") {
+      await sendMessage(
+        env,
+        chatId,
+        "برای استفاده از نام برق‌من یا تغییر آن، یکی از دکمه‌های پیام تأیید را بزنید.",
+      );
+      return true;
+    }
+
+    if (flow.state === "awaiting_region_city_label") {
+      const regionId = flow.city_key ?? "";
+      const label = normalizePersianText(text).slice(0, 50);
+      if (!/^[a-f0-9]{24}$/i.test(regionId)) {
+        await clearAdminFlow(env.DB, telegramUserId);
+        await sendMessage(env, chatId, "شناسه منطقه منقضی شده است.");
+        return true;
+      }
+      if (label.length < 2) {
+        await sendMessage(
+          env,
+          chatId,
+          "نام نمایشی شهر یا منطقه باید حداقل ۲ نویسه باشد.",
+        );
+        return true;
+      }
+
+      try {
+        await createRegionCityOrArea(
+          env,
+          chatId,
+          telegramUserId,
+          regionId,
+          flow.province_key,
+          label,
+        );
+        await clearAdminFlow(env.DB, telegramUserId);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        await sendMessage(env, chatId, `⚠️ ${escapeHtml(detail)}`);
+      }
+      return true;
+    }
+  }
+
+  if (
+    flow.mode === "province_add" ||
+    flow.mode?.startsWith("province_add_region:")
+  ) {
     if (flow.state === "awaiting_province_label") {
       const label = normalizePersianText(text);
 
@@ -5976,6 +6168,9 @@ async function handleCallbackQuery(
     data.startsWith(ADMIN_REGION_LINK_CITY_PREFIX) ||
     data.startsWith(ADMIN_REGION_ADD_PREFIX) ||
     data.startsWith(ADMIN_REGION_ADD_PROVINCE_PREFIX) ||
+    data.startsWith(ADMIN_REGION_CREATE_PROVINCE_PREFIX) ||
+    data.startsWith(ADMIN_REGION_USE_NAME_PREFIX) ||
+    data.startsWith(ADMIN_REGION_EDIT_NAME_PREFIX) ||
     data.startsWith(ADMIN_OPERATION_CONFIRM_PREFIX) ||
     data.startsWith(ADMIN_BULK_ACCEPT_PREFIX) ||
     data.startsWith(ADMIN_BULK_REJECT_PREFIX) ||
@@ -6156,6 +6351,125 @@ async function handleCallbackQuery(
       await openAdminRegions(env, chatId, telegramUserId);
       return;
     }
+
+    if (data.startsWith(ADMIN_REGION_CREATE_PROVINCE_PREFIX)) {
+      const regionId = data.slice(ADMIN_REGION_CREATE_PROVINCE_PREFIX.length);
+      const region = /^[a-f0-9]{24}$/i.test(regionId)
+        ? await getRegionCatalog(env.DB, regionId)
+        : null;
+      if (!region || !region.province_label) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "استان پیشنهادی یا منطقه پیدا نشد.",
+          true,
+        );
+        return;
+      }
+
+      await setAdminFlow(
+        env.DB,
+        telegramUserId,
+        chatId,
+        "awaiting_province_key",
+        null,
+        region.province_label,
+        [],
+        `province_add_region:${regionId}`,
+      );
+      await answerCallbackQuery(env, callbackQuery.id, "ایجاد استان پیشنهادی");
+      await sendMessage(
+        env,
+        chatId,
+        [
+          `نام پیشنهادی استان: <b>${escapeHtml(region.province_label)}</b>`,
+          "",
+          "کلید انگلیسی استان را وارد کنید؛ مثلاً:",
+          "<code>tehran</code>",
+        ].join("\n"),
+        {
+          keyboard: [[{ text: CANCEL_BUTTON }, { text: MAIN_MENU_BUTTON }]],
+          resize_keyboard: true,
+          is_persistent: true,
+        },
+      );
+      return;
+    }
+
+    if (
+      data.startsWith(ADMIN_REGION_USE_NAME_PREFIX) ||
+      data.startsWith(ADMIN_REGION_EDIT_NAME_PREFIX)
+    ) {
+      const edit = data.startsWith(ADMIN_REGION_EDIT_NAME_PREFIX);
+      const prefix = edit
+        ? ADMIN_REGION_EDIT_NAME_PREFIX
+        : ADMIN_REGION_USE_NAME_PREFIX;
+      const regionId = data.slice(prefix.length);
+      const flow = await getAdminFlow(env.DB, telegramUserId);
+      if (
+        !/^[a-f0-9]{24}$/i.test(regionId) ||
+        !flow ||
+        flow.mode !== "region_city_add" ||
+        flow.city_key !== regionId ||
+        !flow.city_label
+      ) {
+        await answerCallbackQuery(
+          env,
+          callbackQuery.id,
+          "عملیات افزودن شهر یا منطقه منقضی شده است.",
+          true,
+        );
+        return;
+      }
+
+      if (edit) {
+        await setAdminFlow(
+          env.DB,
+          telegramUserId,
+          chatId,
+          "awaiting_region_city_label",
+          regionId,
+          flow.city_label,
+          [],
+          "region_city_add",
+          flow.province_key,
+        );
+        await answerCallbackQuery(env, callbackQuery.id, "نام نمایشی را وارد کنید.");
+        await sendMessage(
+          env,
+          chatId,
+          [
+            `نام برق‌من: <b>${escapeHtml(flow.city_label)}</b>`,
+            "",
+            "نامی را که باید در ربات نمایش داده شود وارد کنید.",
+          ].join("\n"),
+          {
+            keyboard: [[{ text: CANCEL_BUTTON }, { text: MAIN_MENU_BUTTON }]],
+            resize_keyboard: true,
+            is_persistent: true,
+          },
+        );
+        return;
+      }
+
+      await answerCallbackQuery(env, callbackQuery.id, "در حال افزودن…");
+      try {
+        await createRegionCityOrArea(
+          env,
+          chatId,
+          telegramUserId,
+          regionId,
+          flow.province_key,
+          flow.city_label,
+        );
+        await clearAdminFlow(env.DB, telegramUserId);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        await sendMessage(env, chatId, `⚠️ ${escapeHtml(detail)}`);
+      }
+      return;
+    }
+
     if (data.startsWith(ADMIN_REGION_LINK_CITY_PREFIX)) {
       const value = data.slice(ADMIN_REGION_LINK_CITY_PREFIX.length);
       const [regionId = "", cityKey = ""] = value.split(":", 2);
@@ -6208,6 +6522,7 @@ async function handleCallbackQuery(
         );
         return;
       }
+
       const [region, province] = await Promise.all([
         getRegionCatalog(env.DB, regionId),
         getProvince(env.DB, provinceKey),
@@ -6222,74 +6537,48 @@ async function handleCallbackQuery(
         return;
       }
 
-      const existing = await findCityByLabel(
+      await setAdminFlow(
         env.DB,
-        region.county_label,
-        provinceKey,
-      );
-      if (existing) {
-        await linkRegionCatalogToCity(
-          env.DB,
-          regionId,
-          existing.province_key,
-          existing.key,
-          telegramUserId,
-          "link_existing_during_add",
-        );
-        await answerCallbackQuery(
-          env,
-          callbackQuery.id,
-          "شهر موجود بود و منطقه به آن متصل شد.",
-        );
-        await openAdminRegion(env, chatId, telegramUserId, regionId);
-        return;
-      }
-
-      const cityKey = await generateCityKey(
-        region.county_label,
-        provinceKey,
-      );
-      await requestCityDiscovery(
-        env.DB,
-        cityKey,
-        region.county_label,
-        provinceKey,
-      );
-      await linkRegionCatalogToCity(
-        env.DB,
-        regionId,
-        provinceKey,
-        cityKey,
         telegramUserId,
-        "add_city_requested",
+        chatId,
+        "confirm_region_city_label",
+        regionId,
+        region.county_label,
+        [],
+        "region_city_add",
+        province.key,
       );
-      await answerCallbackQuery(
-        env,
-        callbackQuery.id,
-        "شهر در انتظار کشف منابع ساخته شد.",
-      );
+      await answerCallbackQuery(env, callbackQuery.id, province.label);
       await sendMessage(
         env,
         chatId,
         [
-          "✅ <b>شهر از روی منطقه ساخته شد</b>",
-          `🗺 <b>استان:</b> ${escapeHtml(province.label)}`,
-          `🏙 <b>شهر:</b> ${escapeHtml(region.county_label)}`,
+          "📍 <b>تأیید نام شهر یا منطقه</b>",
           "",
-          "شهر فعلاً غیرفعال و در انتظار کشف منابع است؛ بنابراین در منوی عمومی کاربران نمایش داده نمی‌شود.",
+          `🗺 <b>استان:</b> ${escapeHtml(province.label)}`,
+          `🏢 <b>شرکت/منطقه برق:</b> ${escapeHtml(region.source_region_label || "-")}`,
+          `📡 <b>نام برق‌من:</b> ${escapeHtml(region.county_label)}`,
+          "",
+          "همین نام استفاده شود یا نام نمایشی دیگری وارد می‌کنید؟",
         ].join("\n"),
         {
           inline_keyboard: [
             [
               {
-                text: "🔎 کشف منابع الان",
-                callback_data: ADMIN_DISCOVER_PENDING_CALLBACK,
+                text: "✅ استفاده از همین نام",
+                callback_data: `${ADMIN_REGION_USE_NAME_PREFIX}${regionId}`,
               },
             ],
             [
               {
-                text: "⬅️ بازگشت به منطقه",
-                callback_data: `${ADMIN_REGION_SHOW_PREFIX}${regionId}`,
+                text: "✏️ تغییر نام نمایشی",
+                callback_data: `${ADMIN_REGION_EDIT_NAME_PREFIX}${regionId}`,
+              },
+            ],
+            [
+              {
+                text: "⬅️ انتخاب استان دیگر",
+                callback_data: `${ADMIN_REGION_ADD_PREFIX}${regionId}`,
               },
             ],
             [{ text: "🏠 منوی اصلی", callback_data: MAIN_MENU_CALLBACK }],
@@ -7109,7 +7398,8 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
 
       if (
         !flow ||
-        flow.mode !== "province_add" ||
+        (flow.mode !== "province_add" &&
+      !flow.mode?.startsWith("province_add_region:")) ||
         flow.state !== "confirm_province_save" ||
         !flow.city_key ||
         !flow.city_label
@@ -7129,6 +7419,9 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
           flow.city_key,
           flow.city_label,
         );
+        const returnRegionId = flow.mode?.startsWith("province_add_region:")
+          ? flow.mode.slice("province_add_region:".length)
+          : "";
 
         await clearAdminFlow(env.DB, telegramUserId);
 
@@ -7145,11 +7438,20 @@ ${escapeHtml(error instanceof Error ? error.message : "خطای نامشخص")}`
           adminMenuKeyboard(),
         );
 
-        await openAdminCities(
-          env,
-          chatId,
-          telegramUserId,
-        );
+        if (/^[a-f0-9]{24}$/i.test(returnRegionId)) {
+          await openAdminRegionAddProvince(
+            env,
+            chatId,
+            telegramUserId,
+            returnRegionId,
+          );
+        } else {
+          await openAdminCities(
+            env,
+            chatId,
+            telegramUserId,
+          );
+        }
       } catch (error) {
         const detail =
           error instanceof Error
