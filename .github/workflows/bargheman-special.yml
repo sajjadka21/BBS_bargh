@@ -1,4 +1,4 @@
-﻿name: Fetch Bargheman special outages
+name: Fetch Bargheman special outages
 
 on:
   schedule:
@@ -43,11 +43,11 @@ jobs:
         run: |
           "%PYTHON_EXE%" -m pip install --disable-pip-version-check requests jdatetime tzdata
 
-      - name: Fetch and synchronize approved bills
+      - name: Probe Bargheman endpoint variants
         env:
           WORKER_SYNC_URL: ${{ secrets.WORKER_SYNC_URL }}
           WORKER_SYNC_SECRET: ${{ secrets.WORKER_SYNC_SECRET }}
           BARGHEMAN_AUTHORIZATION: ${{ secrets.BARGHEMAN_AUTHORIZATION }}
           BARGHEMAN_PLANNED_TEMPLATE: ${{ secrets.BARGHEMAN_PLANNED_TEMPLATE }}
         run: |
-          "%PYTHON_EXE%" bargheman_special_fetch.py
+          "%PYTHON_EXE%" bargheman_endpoint_probe.py
