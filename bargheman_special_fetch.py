@@ -754,11 +754,45 @@ def main() -> int:
                 data=json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
                 timeout=45,
             )
+            try:
+                response_body = response.json()
+            except ValueError:
+                response_body = None
+
             if response.status_code in (401, 403):
-                send_health("auth_failed", f"PlannedBlackoutsReport returned HTTP {response.status_code}.", expires)
-                raise RuntimeError("Bargheman authorization was rejected.")
-            response.raise_for_status()
-            response_body = response.json()
+                send_health(
+                    "auth_failed",
+                    f"PlannedBlackoutsReport returned HTTP {response.status_code}.",
+                    expires,
+                )
+                raise RuntimeError(
+                    f"Bargheman authorization was rejected with HTTP "
+                    f"{response.status_code}."
+                )
+
+            if response.status_code >= 400:
+                detail = bargheman_error_text(response_body)
+                if not detail:
+                    content_type = response.headers.get(
+                        "Content-Type",
+                        "unknown",
+                    )
+                    detail = (
+                        "?????? ???? ???? ???? ???? ??????????? ????????? "
+                        f"content-type={content_type}; "
+                        f"response-bytes={len(response.content)}"
+                    )
+
+                raise RuntimeError(
+                    f"PlannedBlackoutsReport HTTP "
+                    f"{response.status_code}: {detail}"
+                )
+
+            if response_body is None:
+                raise RuntimeError(
+                    "PlannedBlackoutsReport returned invalid JSON."
+                )
+
             outages = extract_outages(response_body)
             if not outages and not provider_data_is_empty(response_body):
                 results.append({
