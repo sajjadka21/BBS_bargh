@@ -368,15 +368,25 @@ def fetch_source_city(
 
 
 def merge_city_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge duplicate blocks by normalized address and keep every known ID."""
-    merged: dict[str, dict[str, Any]] = {}
+    """Merge duplicate copies of the same outage event.
+
+    One address/block can legitimately have multiple outages on the same day.
+    Address + date + start time identifies an event, so separate time slots are
+    preserved while duplicate rows from overlapping source city IDs are merged.
+    """
+    merged: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     for row in rows:
         address = str(row["address"])
-        current = merged.get(address)
+        event_key = (
+            address,
+            str(row.get("date", "")).strip(),
+            str(row.get("from", "")).strip(),
+        )
+        current = merged.get(event_key)
 
         if current is None:
-            merged[address] = {
+            merged[event_key] = {
                 **row,
                 "outage_numbers": list(row.get("outage_numbers", [])),
                 "source_city_ids": list(row.get("source_city_ids", [])),
@@ -397,8 +407,8 @@ def merge_city_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             key=lambda value: int(value) if str(value).isdigit() else str(value),
         )
 
-        # Keep the first complete block returned by the website. Fill only gaps
-        # from duplicate source rows so one address remains one logical block.
+        # Keep the first complete copy of this exact event. Fill only gaps from
+        # duplicate source rows. Different start times remain separate events.
         for field in ("type", "from", "to", "date"):
             if not current.get(field) and row.get(field):
                 current[field] = row[field]

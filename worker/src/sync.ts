@@ -178,9 +178,18 @@ async function sha256(value: string): Promise<string> {
 async function outageIdentityKey(
   cityKey: string,
   address: string,
+  outageDate: string,
+  fromTime: string,
 ): Promise<string> {
   const canonicalAddress = canonicalizeAddressIdentity(address);
-  return sha256([cityKey, canonicalAddress].join("\u001f"));
+  return sha256(
+    [
+      cityKey,
+      canonicalAddress,
+      normalizePersianText(outageDate),
+      normalizePersianText(fromTime),
+    ].join("\u001f"),
+  );
 }
 
 async function snapshotIdentityFingerprint(
@@ -236,7 +245,12 @@ async function normalizeRows(
 
       return {
         cityKey,
-        outageKey: await outageIdentityKey(cityKey, address),
+        outageKey: await outageIdentityKey(
+          cityKey,
+          address,
+          outageDate,
+          fromTime,
+        ),
         address,
         outageType,
         fromTime,
@@ -390,20 +404,60 @@ function parsePendingNormalizedRows(value: string): NormalizedOutage[] {
 
 function reconcileIncomingIdentity(
   incomingRows: NormalizedOutage[],
-  existingRows: Array<{ outageKey: string; address: string }>,
+  existingRows: Array<{
+    outageKey: string;
+    address: string;
+    outageDate: string;
+    fromTime: string;
+  }>,
 ): NormalizedOutage[] {
   const existingKeys = new Set(existingRows.map((row) => row.outageKey));
-  const keysByCanonicalAddress = new Map<string, string[]>();
+  const keysByExactEvent = new Map<string, string[]>();
+  const keysByAddressDate = new Map<string, string[]>();
+
+  const addressDateKey = (address: string, outageDate: string) =>
+    [
+      canonicalizeAddressIdentity(address),
+      normalizePersianText(outageDate),
+    ].join("\u001f");
+
+  const exactEventKey = (
+    address: string,
+    outageDate: string,
+    fromTime: string,
+  ) =>
+    [
+      addressDateKey(address, outageDate),
+      normalizePersianText(fromTime),
+    ].join("\u001f");
 
   for (const row of existingRows) {
-    const canonical = canonicalizeAddressIdentity(row.address);
-    if (!canonical) {
+    if (!canonicalizeAddressIdentity(row.address)) {
       continue;
     }
 
-    const keys = keysByCanonicalAddress.get(canonical) ?? [];
-    keys.push(row.outageKey);
-    keysByCanonicalAddress.set(canonical, keys);
+    const addressDate = addressDateKey(row.address, row.outageDate);
+    const addressDateKeys = keysByAddressDate.get(addressDate) ?? [];
+    addressDateKeys.push(row.outageKey);
+    keysByAddressDate.set(addressDate, addressDateKeys);
+
+    const exact = exactEventKey(
+      row.address,
+      row.outageDate,
+      row.fromTime,
+    );
+    const exactKeys = keysByExactEvent.get(exact) ?? [];
+    exactKeys.push(row.outageKey);
+    keysByExactEvent.set(exact, exactKeys);
+  }
+
+  const incomingCountByAddressDate = new Map<string, number>();
+  for (const row of incomingRows) {
+    const key = addressDateKey(row.address, row.outageDate);
+    incomingCountByAddressDate.set(
+      key,
+      (incomingCountByAddressDate.get(key) ?? 0) + 1,
+    );
   }
 
   return incomingRows.map((row) => {
@@ -411,21 +465,41 @@ function reconcileIncomingIdentity(
       return row;
     }
 
-    const canonical = canonicalizeAddressIdentity(row.address);
-    const candidates = canonical
-      ? keysByCanonicalAddress.get(canonical) ?? []
-      : [];
+    const exactCandidates =
+      keysByExactEvent.get(
+        exactEventKey(row.address, row.outageDate, row.fromTime),
+      ) ?? [];
 
-    // Reuse an old key only for one unambiguous exact canonical match.
-    const candidateKey = candidates[0];
-    if (candidates.length !== 1 || !candidateKey) {
-      return row;
+    // Reuse a legacy address-only key when the exact date/start event matches.
+    // This avoids a duplicate on the first fetch after deploying this change.
+    if (exactCandidates.length === 1 && exactCandidates[0]) {
+      return {
+        ...row,
+        outageKey: exactCandidates[0],
+      };
     }
 
-    return {
-      ...row,
-      outageKey: candidateKey,
-    };
+    const addressDate = addressDateKey(row.address, row.outageDate);
+    const addressDateCandidates =
+      keysByAddressDate.get(addressDate) ?? [];
+    const incomingCount =
+      incomingCountByAddressDate.get(addressDate) ?? 0;
+
+    // Backward compatibility for a single outage at an address. If upstream
+    // corrects its start time, reuse the old key only when both sides contain
+    // exactly one event for this address/date. Multiple time slots stay split.
+    if (
+      incomingCount === 1 &&
+      addressDateCandidates.length === 1 &&
+      addressDateCandidates[0]
+    ) {
+      return {
+        ...row,
+        outageKey: addressDateCandidates[0],
+      };
+    }
+
+    return row;
   });
 }
 
@@ -717,6 +791,8 @@ export async function synchronizeSnapshots(
       storedRows.map((row) => ({
         outageKey: row.outage_key,
         address: row.address,
+        outageDate: row.outage_date,
+        fromTime: row.from_time,
       })),
     );
 
@@ -885,6 +961,8 @@ export async function synchronizeSnapshots(
       previousPendingRows.map((row) => ({
         outageKey: row.outageKey,
         address: row.address,
+        outageDate: row.outageDate,
+        fromTime: row.fromTime,
       })),
     );
 
