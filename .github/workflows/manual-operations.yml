@@ -10,7 +10,6 @@ on:
         options:
           - fetch_all
           - fetch_cities
-          - fetch_special
           - discover_pending
           - discover_all
           - fetch
@@ -28,192 +27,129 @@ concurrency:
 
 jobs:
   run-operation:
-    runs-on: [self-hosted, Windows]
+    runs-on: ubuntu-latest
     timeout-minutes: 120
 
-    defaults:
-      run:
-        shell: powershell
-
     env:
-      PYTHON_EXE: C:\Users\sajjad.ka21\AppData\Local\Programs\Python\Python310\python.exe
+      WORKER_SYNC_URL: ${{ secrets.WORKER_SYNC_URL }}
+      WORKER_SYNC_SECRET: ${{ secrets.WORKER_SYNC_SECRET }}
+      FETCH_SOURCE: github-hosted-manual
+      AUTO_DISCOVER_MAZTOZI_SOURCES: "0"
+      PLAYWRIGHT_BROWSER_CHANNEL: chrome
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Validate runner and install dependencies
-        env:
-          WORKER_SYNC_URL: ${{ secrets.WORKER_SYNC_URL }}
-          WORKER_SYNC_SECRET: ${{ secrets.WORKER_SYNC_SECRET }}
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install base dependencies
         run: |
-          $ErrorActionPreference = "Stop"
+          python -m pip install --disable-pip-version-check -r requirements.txt
 
-          if (-not (Test-Path -LiteralPath $env:PYTHON_EXE)) {
-            throw "Python was not found at $env:PYTHON_EXE"
-          }
-
-          if ([string]::IsNullOrWhiteSpace($env:WORKER_SYNC_URL)) {
-            throw "GitHub secret WORKER_SYNC_URL is missing."
-          }
-
-          if ([string]::IsNullOrWhiteSpace($env:WORKER_SYNC_SECRET)) {
-            throw "GitHub secret WORKER_SYNC_SECRET is missing."
-          }
-
-          & $env:PYTHON_EXE --version
-          & $env:PYTHON_EXE -m pip install --disable-pip-version-check `
-            requests `
-            jdatetime `
-            tzdata `
-            truststore
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Python dependency installation failed."
-          }
-
-      - name: Report Runner start
-        env:
-          WORKER_SYNC_URL: ${{ secrets.WORKER_SYNC_URL }}
-          WORKER_SYNC_SECRET: ${{ secrets.WORKER_SYNC_SECRET }}
+      - name: Validate Worker secrets
         run: |
-          $ErrorActionPreference = "Stop"
+          test -n "$WORKER_SYNC_URL" || { echo "WORKER_SYNC_URL is missing"; exit 1; }
+          test -n "$WORKER_SYNC_SECRET" || { echo "WORKER_SYNC_SECRET is missing"; exit 1; }
 
-          $baseUrl = $env:WORKER_SYNC_URL.TrimEnd("/")
-          if ($baseUrl.EndsWith("/sync")) {
-            $baseUrl = $baseUrl.Substring(0, $baseUrl.Length - 5)
+      - name: Report GitHub-hosted runner start
+        env:
+          MANUAL_OPERATION_ID: ${{ inputs.operation_id }}
+        run: |
+          python - <<'PY'
+          import os
+          import requests
+
+          sync_url = os.environ["WORKER_SYNC_URL"].rstrip("/")
+          base_url = sync_url[:-5] if sync_url.endswith("/sync") else sync_url
+          headers = {
+              "Authorization": f"Bearer {os.environ['WORKER_SYNC_SECRET']}",
+              "Content-Type": "application/json; charset=utf-8",
           }
-
-          $headers = @{
-            Authorization = "Bearer $env:WORKER_SYNC_SECRET"
-            "Content-Type" = "application/json; charset=utf-8"
-          }
-
-          $runUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
-
-          $body = @{
-            operation_id = "${{ inputs.operation_id }}"
-            run_url = $runUrl
-          } | ConvertTo-Json -Compress
-
-          Invoke-RestMethod `
-            -Method Post `
-            -Uri "$baseUrl/admin/manual-operation-started" `
-            -Headers $headers `
-            -Body $body
+          run_url = (
+              f"{os.environ['GITHUB_SERVER_URL']}/"
+              f"{os.environ['GITHUB_REPOSITORY']}/actions/runs/"
+              f"{os.environ['GITHUB_RUN_ID']}"
+          )
+          response = requests.post(
+              f"{base_url}/admin/manual-operation-started",
+              headers=headers,
+              json={
+                  "operation_id": os.environ["MANUAL_OPERATION_ID"],
+                  "run_url": run_url,
+              },
+              timeout=30,
+          )
+          response.raise_for_status()
+          PY
 
       - name: Run requested operation
         id: operation
         env:
-          WORKER_SYNC_URL: ${{ secrets.WORKER_SYNC_URL }}
-          WORKER_SYNC_SECRET: ${{ secrets.WORKER_SYNC_SECRET }}
-          BARGHEMAN_AUTHORIZATION: ${{ secrets.BARGHEMAN_AUTHORIZATION }}
-          BARGHEMAN_PLANNED_TEMPLATE: ${{ secrets.BARGHEMAN_PLANNED_TEMPLATE }}
-          FETCH_SOURCE: telegram-admin-manual
-          AUTO_DISCOVER_MAZTOZI_SOURCES: "0"
-          PLAYWRIGHT_BROWSER_CHANNEL: chrome
+          OPERATION: ${{ inputs.operation }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $operation = "${{ inputs.operation }}"
+          set -euo pipefail
 
-          function Invoke-ProjectPython {
-            param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
+          case "$OPERATION" in
+            fetch_all|fetch_cities|fetch)
+              python khamooshi_notify.py
+              ;;
 
-            & $env:PYTHON_EXE @Arguments
+            discover_pending)
+              python -m pip install --disable-pip-version-check playwright
+              google-chrome --version
+              python discover_maztozi_sources.py --mode pending
+              ;;
 
-            if ($LASTEXITCODE -ne 0) {
-              throw "Python command failed: $($Arguments -join ' ')"
-            }
-          }
+            discover_all)
+              python -m pip install --disable-pip-version-check playwright
+              google-chrome --version
+              python discover_maztozi_sources.py --mode all
+              ;;
 
-          switch ($operation) {
-            "fetch_all" {
-              Invoke-ProjectPython ".\khamooshi_notify.py"
-              Invoke-ProjectPython ".\bargheman_special_fetch.py"
-              break
-            }
-
-            "fetch_cities" {
-              Invoke-ProjectPython ".\khamooshi_notify.py"
-              break
-            }
-
-            # Backward compatibility for an older Telegram button.
-            "fetch" {
-              Invoke-ProjectPython ".\khamooshi_notify.py"
-              break
-            }
-
-            "fetch_special" {
-              Invoke-ProjectPython ".\bargheman_special_fetch.py"
-              break
-            }
-
-            "discover_pending" {
-              & $env:PYTHON_EXE -c "import playwright" 2>$null
-              if ($LASTEXITCODE -ne 0) {
-                Invoke-ProjectPython "-m" "pip" "install" "playwright"
-              }
-
-              Invoke-ProjectPython `
-                ".\discover_maztozi_sources.py" `
-                "--mode" `
-                "pending"
-              break
-            }
-
-            "discover_all" {
-              & $env:PYTHON_EXE -c "import playwright" 2>$null
-              if ($LASTEXITCODE -ne 0) {
-                Invoke-ProjectPython "-m" "pip" "install" "playwright"
-              }
-
-              Invoke-ProjectPython `
-                ".\discover_maztozi_sources.py" `
-                "--mode" `
-                "all"
-              break
-            }
-
-            default {
-              throw "Unsupported operation: $operation"
-            }
-          }
+            *)
+              echo "Unsupported operation while Bargheman is disabled: $OPERATION"
+              exit 2
+              ;;
+          esac
 
       - name: Report final result
         if: always()
         env:
-          WORKER_SYNC_URL: ${{ secrets.WORKER_SYNC_URL }}
-          WORKER_SYNC_SECRET: ${{ secrets.WORKER_SYNC_SECRET }}
+          MANUAL_OPERATION_ID: ${{ inputs.operation_id }}
+          OPERATION_OUTCOME: ${{ steps.operation.outcome }}
         run: |
-          $ErrorActionPreference = "Continue"
+          python - <<'PY'
+          import os
+          import requests
 
-          $baseUrl = $env:WORKER_SYNC_URL.TrimEnd("/")
-          if ($baseUrl.EndsWith("/sync")) {
-            $baseUrl = $baseUrl.Substring(0, $baseUrl.Length - 5)
+          sync_url = os.environ["WORKER_SYNC_URL"].rstrip("/")
+          base_url = sync_url[:-5] if sync_url.endswith("/sync") else sync_url
+          headers = {
+              "Authorization": f"Bearer {os.environ['WORKER_SYNC_SECRET']}",
+              "Content-Type": "application/json; charset=utf-8",
           }
-
-          $headers = @{
-            Authorization = "Bearer $env:WORKER_SYNC_SECRET"
-            "Content-Type" = "application/json; charset=utf-8"
-          }
-
-          $succeeded = "${{ steps.operation.outcome }}" -eq "success"
-          $errorText = if ($succeeded) {
-            ""
-          }
-          else {
-            "The operation failed in GitHub Actions. Review the workflow run logs for details."
-          }
-
-          $body = @{
-            operation_id = "${{ inputs.operation_id }}"
-            ok = $succeeded
-            error = $errorText
-          } | ConvertTo-Json -Compress
-
-          Invoke-RestMethod `
-            -Method Post `
-            -Uri "$baseUrl/admin/manual-operation-result" `
-            -Headers $headers `
-            -Body $body
+          succeeded = os.environ.get("OPERATION_OUTCOME") == "success"
+          error_text = "" if succeeded else (
+              "The operation failed in GitHub Actions. "
+              "Review the workflow run logs for details."
+          )
+          try:
+              response = requests.post(
+                  f"{base_url}/admin/manual-operation-result",
+                  headers=headers,
+                  json={
+                      "operation_id": os.environ["MANUAL_OPERATION_ID"],
+                      "ok": succeeded,
+                      "error": error_text,
+                  },
+                  timeout=30,
+              )
+              response.raise_for_status()
+          except Exception as exc:
+              print(f"Could not report final result: {exc}")
+          PY
