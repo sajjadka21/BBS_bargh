@@ -28,6 +28,20 @@ export interface Env {
   TELEGRAM_BOT_TOKEN: string;
   TELEGRAM_WEBHOOK_SECRET: string;
   SYNC_SECRET: string;
+
+  PARSYAR_POWER_ENABLED?: string;
+
+  PARSYAR_POWER_DRY_RUN?: string;
+
+  PARSYAR_POWER_SECRET?: string;
+
+  PARSYAR_POWER_ENDPOINT?: string;
+
+  PARSYAR_POWER_CITY_KEY?: string;
+
+  PARSYAR_POWER_MATCH_MODE?: string;
+
+  PARSYAR_POWER_MATCH_VALUE?: string;
   PERSONALIZATION_PASSWORD?: string;
   SERVICE_PASSWORD_PEPPER?: string;
   ADMIN_TELEGRAM_USER_ID?: string;

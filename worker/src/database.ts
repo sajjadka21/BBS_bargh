@@ -133,39 +133,6 @@ function statusUpsertStatement(
     );
 }
 
-function cleanupStatements(db: D1Database) {
-  return [
-    db.prepare(
-      "DELETE FROM processed_updates " +
-        "WHERE processed_at < datetime('now', '-30 days')",
-    ),
-    db.prepare(
-      "DELETE FROM notification_batches " +
-        "WHERE julianday(created_at) < julianday('now', '-14 days')",
-    ),
-    db.prepare(
-      "DELETE FROM notification_center_items " +
-        "WHERE julianday(created_at) < julianday('now', '-14 days')",
-    ),
-    db.prepare(
-      "DELETE FROM city_notification_deliveries " +
-        "WHERE julianday(sent_at) < julianday('now', '-90 days')",
-    ),
-    db.prepare(
-      "DELETE FROM city_notification_claims " +
-        "WHERE julianday(claimed_at) < julianday('now', '-6 hours')",
-    ),
-    db.prepare(
-      "DELETE FROM city_notification_events " +
-        "WHERE julianday(created_at) < julianday('now', '-30 days')",
-    ),
-    db.prepare(
-      "DELETE FROM personal_outage_notifications " +
-        "WHERE julianday(sent_at) < julianday('now', '-90 days')",
-    ),
-  ];
-}
-
 export async function claimUpdate(
   db: D1Database,
   updateId: number,
@@ -266,7 +233,7 @@ export async function searchCityOutages(
   // Strict normalized substring matching only. No stop-word removal, fuzzy
   // similarity, token scoring, or result re-ranking is applied. Filtering in
   // the Worker also avoids D1 LIKE-pattern byte limits for Persian text.
-  const rows = await listCityOutages(db, cityKey);
+  const rows = await listCityOutagesForIdentity(db, cityKey);
   return rows
     .filter((row) =>
       normalizePersianText(row.address).includes(normalizedQuery),
@@ -353,7 +320,6 @@ export async function savePendingCitySnapshot(
       decision,
       snapshotDate,
     ),
-    ...cleanupStatements(db),
   ]);
 }
 
@@ -386,7 +352,6 @@ export async function updateCitySyncMetadata(
       decision,
       snapshotDate,
     ),
-    ...cleanupStatements(db),
   ]);
 }
 
@@ -410,7 +375,6 @@ export async function mergeCitySnapshot(
       decision,
       activeDate,
     ),
-    ...cleanupStatements(db),
   ]);
 }
 
@@ -452,7 +416,6 @@ export async function activateCitySnapshot(
     db
       .prepare("DELETE FROM pending_city_snapshots WHERE city_key = ?")
       .bind(cityKey),
-    ...cleanupStatements(db),
   ]);
 }
 

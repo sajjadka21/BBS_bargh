@@ -24,6 +24,7 @@ import {
   setTelegramWebhook,
 } from "./telegram";
 import { synchronizeSnapshots } from "./sync";
+import { syncParsyarPowerOutage } from "./parsyar-power";
 import {
   completeManualOperation,
   markManualOperationStarted,
@@ -593,11 +594,80 @@ async function route(request: Request, env: Env): Promise<Response> {
     return jsonResponse({ ok: true, health });
   }
 
+  if (
+    request.method === "POST" &&
+    url.pathname === "/admin/parsyar-power-sync"
+  ) {
+    if (!hasBearerSecret(request, env.SYNC_SECRET)) return unauthorized();
+    await refreshRuntimeCities(env);
+
+    try {
+      const parsyarPower =
+        await syncParsyarPowerOutage(
+          env,
+          null,
+          { force: true },
+        );
+
+      return jsonResponse({
+        ok: true,
+        parsyar_power:
+          parsyarPower,
+      });
+    } catch (error) {
+      console.error(
+        "[parsyar.power] admin sync failed",
+        error,
+      );
+
+      return jsonResponse(
+        {
+          ok: false,
+          error:
+            "PARSYAR_POWER_SYNC_FAILED",
+        },
+        500,
+      );
+    }
+  }
+
   if (request.method === "POST" && url.pathname === "/sync") {
     if (!hasBearerSecret(request, env.SYNC_SECRET)) return unauthorized();
     await refreshRuntimeCities(env);
     const payload = await parseJson(request);
-    return jsonResponse(await synchronizeSnapshots(env, payload));
+    const syncResult =
+      await synchronizeSnapshots(
+        env,
+        payload,
+      );
+
+    let parsyarPower:
+      Record<string, unknown>;
+
+    try {
+      parsyarPower =
+        await syncParsyarPowerOutage(
+          env,
+          payload,
+        );
+    } catch (error) {
+      console.error(
+        "[parsyar.power] automatic sync failed",
+        error,
+      );
+
+      parsyarPower = {
+        ok: false,
+        error:
+          "PARSYAR_POWER_SYNC_FAILED",
+      };
+    }
+
+    return jsonResponse({
+      ...syncResult,
+      parsyar_power:
+        parsyarPower,
+    });
   }
 
   if (request.method === "POST" && url.pathname === "/telegram") {
@@ -659,6 +729,77 @@ async function route(request: Request, env: Env): Promise<Response> {
   return jsonResponse({ ok: false, error: "Not found" }, 404);
 }
 
+const STALE_SYNC_THRESHOLD_MS = 6 * 60 * 60 * 1000;
+
+async function checkAndNotifyStaleSync(env: Env): Promise<{
+  stale: boolean;
+  hoursSinceLastSync: number | null;
+  notified: boolean;
+}> {
+  const statuses = await listSyncStatuses(env.DB);
+  if (statuses.length === 0) {
+    return { stale: false, hoursSinceLastSync: null, notified: false };
+  }
+
+  let latestMs = 0;
+  for (const status of statuses) {
+    const parsed = Date.parse(status.updated_at || status.fetched_at || "");
+    if (Number.isFinite(parsed) && parsed > latestMs) {
+      latestMs = parsed;
+    }
+  }
+
+  if (!latestMs) {
+    return { stale: false, hoursSinceLastSync: null, notified: false };
+  }
+
+  const ageMs = Date.now() - latestMs;
+  const hoursSinceLastSync = Math.floor(ageMs / (60 * 60 * 1000));
+  const nowIso = new Date().toISOString();
+
+  if (ageMs < STALE_SYNC_THRESHOLD_MS) {
+    await updateProviderHealth(env.DB, {
+      provider_key: "maztozi_sync",
+      status: "ok",
+      detail: "همگام‌سازی مازتوزی فعال است.",
+      checked_at: nowIso,
+    });
+    return { stale: false, hoursSinceLastSync, notified: false };
+  }
+
+  const detail =
+    `بیش از ${hoursSinceLastSync} ساعت از آخرین همگام‌سازی موفق مازتوزی گذشته است ` +
+    `(آخرین: ${new Date(latestMs).toISOString()}).`;
+
+  const health = await updateProviderHealth(env.DB, {
+    provider_key: "maztozi_sync",
+    status: "stale",
+    detail,
+    checked_at: nowIso,
+  });
+
+  const adminId = env.ADMIN_TELEGRAM_USER_ID?.trim() ?? "";
+  if (!adminId || !health.should_notify_admin) {
+    return { stale: true, hoursSinceLastSync, notified: false };
+  }
+
+  await callTelegram(env, "sendMessage", {
+    chat_id: adminId,
+    text: [
+      "🚨 <b>هشدار توقف همگام‌سازی خاموشی‌ها</b>",
+      "",
+      `⏱ آخرین همگام‌سازی موفق: <b>${hoursSinceLastSync} ساعت پیش</b>`,
+      `🕒 زمان (UTC): <code>${escapeHtml(new Date(latestMs).toISOString())}</code>`,
+      "",
+      "لطفاً وضعیت Runner ویندوز، اینترنت و فعال بودن Workflowها در GitHub Actions را بررسی کنید.",
+    ].join("\n"),
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+  });
+
+  return { stale: true, hoursSinceLastSync, notified: true };
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     try {
@@ -687,9 +828,13 @@ export default {
 
     if (controller.cron === "0 */3 * * *") {
       ctx.waitUntil(
-        runScheduledCityNotifications(env).then((cityNotifications) => {
+        Promise.all([
+          runScheduledCityNotifications(env),
+          checkAndNotifyStaleSync(env),
+        ]).then(([cityNotifications, staleSync]) => {
           console.log("Three-hour city notification cycle completed", {
             cityNotifications,
+            staleSync,
           });
         }),
       );

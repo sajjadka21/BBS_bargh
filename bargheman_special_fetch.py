@@ -16,6 +16,16 @@ from zoneinfo import ZoneInfo
 import jdatetime
 import requests
 
+try:
+    import truststore
+
+    truststore.inject_into_ssl()
+except ImportError:
+    pass
+
+WORKER_TIMEOUT = (10, 45)
+_PREFERRED_WORKER_TRUST_ENV = False
+
 API_BASE = "https://uiapi2.saapa.ir"
 GET_BILLS_PATH = "/api/ebills/GetBills"
 ADD_BILL_PATH = "/api/ebills/AddBill"
@@ -456,18 +466,58 @@ def provider_data_is_empty(response_body: object) -> bool:
     return False
 
 
-def post_worker(path: str, payload: object) -> dict[str, Any]:
-    session = requests.Session()
-    session.trust_env = False
-    response = session.post(
-        worker_base_url() + path,
-        headers=worker_headers(),
-        json=payload,
-        timeout=45,
+def _worker_request(
+    method: str,
+    path: str,
+    payload: object | None = None,
+) -> dict[str, Any]:
+    global _PREFERRED_WORKER_TRUST_ENV
+    url = worker_base_url() + path
+    headers = {
+        **worker_headers(),
+        "Connection": "close",
+    }
+    attempt_modes = (
+        [True, True, False, False]
+        if _PREFERRED_WORKER_TRUST_ENV
+        else [False, True, False, True]
     )
-    response.raise_for_status()
-    body = response.json()
-    return body if isinstance(body, dict) else {"result": body}
+    last_error: Exception | None = None
+
+    for attempt, use_env_proxy in enumerate(attempt_modes, start=1):
+        session = requests.Session()
+        session.trust_env = use_env_proxy
+        try:
+            response = session.request(
+                method,
+                url,
+                headers=headers,
+                json=payload if method.upper() != "GET" else None,
+                timeout=WORKER_TIMEOUT,
+            )
+            response.raise_for_status()
+            body = response.json()
+            _PREFERRED_WORKER_TRUST_ENV = use_env_proxy
+            return body if isinstance(body, dict) else {"result": body}
+        except (requests.RequestException, ValueError) as exc:
+            last_error = exc
+            if attempt < len(attempt_modes):
+                delay = attempt * 4
+                mode_label = "proxy-env" if use_env_proxy else "direct"
+                print(
+                    f"Worker {method} {path} attempt {attempt} ({mode_label}) failed: {exc}. "
+                    f"Retrying in {delay}s...",
+                    file=sys.stderr,
+                )
+                time.sleep(delay)
+        finally:
+            session.close()
+
+    raise RuntimeError(f"Worker request {method} {path} failed: {last_error}")
+
+
+def post_worker(path: str, payload: object) -> dict[str, Any]:
+    return _worker_request("POST", path, payload)
 
 
 def send_health(status: str, detail: str, expires: datetime | None) -> None:
@@ -487,15 +537,7 @@ def send_health(status: str, detail: str, expires: datetime | None) -> None:
 
 
 def get_targets() -> list[dict[str, Any]]:
-    session = requests.Session()
-    session.trust_env = False
-    response = session.get(
-        worker_base_url() + "/special/fetch-config",
-        headers=worker_headers(),
-        timeout=45,
-    )
-    response.raise_for_status()
-    body = response.json()
+    body = _worker_request("GET", "/special/fetch-config")
     targets = body.get("targets") if isinstance(body, dict) else None
     if not isinstance(targets, list):
         raise RuntimeError("Worker returned an invalid special fetch configuration.")
