@@ -50,6 +50,26 @@ PUBLIC_NOTICE_SOURCES: list[dict[str, str]] = [
         "province": "مازندران (غرب)",
         "url": "https://bargh-gmaz.ir/" + quote("برنامه-خاموشی-احتمالی"),
     },
+    {
+        "key": "gilan_portal",
+        "province": "گیلان",
+        "url": "https://gilanpdc.ir/",
+    },
+    {
+        "key": "isfahan_province_portal",
+        "province": "اصفهان",
+        "url": "https://epedc.ir/",
+    },
+    {
+        "key": "tehran_great_portal",
+        "province": "تهران بزرگ",
+        "url": "https://tbtb.ir/",
+    },
+    {
+        "key": "kerman_portal",
+        "province": "کرمان",
+        "url": "https://kedc.ir/",
+    },
 ]
 
 DATE_RE = re.compile(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})")
@@ -89,8 +109,22 @@ def discover_public_documents(url: str) -> list[str]:
     seen: set[str] = set()
     for match in DOC_LINK_RE.findall(response.text):
         lower = match.lower()
-        # Skip common layout/logo assets.
-        if any(skip in lower for skip in ("logo", "banner", "icon", "avatar", "sprite")):
+        # Skip common layout/theme/logo assets.
+        if any(
+            skip in lower
+            for skip in (
+                "/assets/images/",
+                "logo",
+                "banner",
+                "icon",
+                "avatar",
+                "sprite",
+                "title.",
+                "close.",
+                "map.",
+                "favicon",
+            )
+        ):
             continue
         absolute = urljoin(url, match.strip())
         if absolute not in seen:
