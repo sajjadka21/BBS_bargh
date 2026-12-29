@@ -10,6 +10,7 @@ on:
         options:
           - fetch_all
           - fetch_cities
+          - fetch_special
           - discover_pending
           - discover_all
           - fetch
@@ -102,6 +103,9 @@ jobs:
 
       - name: Run requested operation
         id: operation
+        env:
+          BARGHEMAN_AUTHORIZATION: ${{ secrets.BARGHEMAN_AUTHORIZATION }}
+          BARGHEMAN_PLANNED_TEMPLATE: ${{ secrets.BARGHEMAN_PLANNED_TEMPLATE }}
         run: |
           $ErrorActionPreference = "Stop"
           $operation = "${{ inputs.operation }}"
@@ -119,6 +123,7 @@ jobs:
           switch ($operation) {
             "fetch_all" {
               Invoke-ProjectPython ".\khamooshi_notify.py"
+              Invoke-ProjectPython ".\bargheman_special_fetch.py"
               break
             }
 
@@ -129,6 +134,11 @@ jobs:
 
             "fetch" {
               Invoke-ProjectPython ".\khamooshi_notify.py"
+              break
+            }
+
+            "fetch_special" {
+              Invoke-ProjectPython ".\bargheman_special_fetch.py"
               break
             }
 

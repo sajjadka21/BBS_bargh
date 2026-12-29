@@ -80,10 +80,16 @@ def fetch_dynamic_cities() -> list[dict[str, Any]]:
 
 IRAN_TZ = ZoneInfo("Asia/Tehran")
 
-FETCH_TIMEOUT_SECONDS = 30
+FETCH_CONNECT_TIMEOUT_SECONDS = 10
+FETCH_READ_TIMEOUT_SECONDS = 25
+FETCH_TIMEOUT = (FETCH_CONNECT_TIMEOUT_SECONDS, FETCH_READ_TIMEOUT_SECONDS)
 FETCH_ATTEMPTS = 3
+SYNC_CONNECT_TIMEOUT_SECONDS = 10
+SYNC_READ_TIMEOUT_SECONDS = 35
 SYNC_TIMEOUT_SECONDS = 30
-SYNC_ATTEMPTS = 3
+SYNC_TIMEOUT = (SYNC_CONNECT_TIMEOUT_SECONDS, SYNC_READ_TIMEOUT_SECONDS)
+SYNC_ATTEMPTS = 4
+CONSECUTIVE_CONNECT_FAILURE_LIMIT = 2
 OUTAGE_DURATION_MINUTES = 120
 
 ENGLISH_TO_PERSIAN_DIGITS = str.maketrans(
@@ -302,7 +308,7 @@ def fetch_source_city(
                 OUTAGES_API_URL,
                 headers=API_HEADERS,
                 json=payload,
-                timeout=FETCH_TIMEOUT_SECONDS,
+                timeout=FETCH_TIMEOUT,
             )
 
             if not response.ok:
@@ -480,20 +486,21 @@ def post_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     headers = {
         "Authorization": f"Bearer {sync_secret}",
         "Content-Type": "application/json; charset=utf-8",
+        "Connection": "close",
     }
-
-    sync_session = requests.Session()
-    sync_session.trust_env = False
 
     last_error: Exception | None = None
 
     for attempt in range(1, SYNC_ATTEMPTS + 1):
+        use_env_proxy = attempt in (3, 4)
+        sync_session = requests.Session()
+        sync_session.trust_env = use_env_proxy
         try:
             response = sync_session.post(
                 sync_url,
                 headers=headers,
                 json=payload,
-                timeout=SYNC_TIMEOUT_SECONDS,
+                timeout=SYNC_TIMEOUT,
             )
 
             if not response.ok:
@@ -527,14 +534,17 @@ def post_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
 
             if attempt < SYNC_ATTEMPTS:
                 delay = attempt * 5
+                mode_label = "proxy-env" if use_env_proxy else "direct"
 
                 print(
-                    f"Sync attempt {attempt} failed: {exc}. "
+                    f"Sync attempt {attempt} ({mode_label}) failed: {exc}. "
                     f"Retrying in {delay}s...",
                     file=sys.stderr,
                 )
 
                 time.sleep(delay)
+        finally:
+            sync_session.close()
 
     raise RuntimeError(
         f"Could not synchronize with Worker: {last_error}"
@@ -612,6 +622,7 @@ def main() -> None:
 
     sync_failures: list[str] = []
     synced_city_count = 0
+    consecutive_maztozi_connect_failures = 0
 
     for city in cities:
         city_key = str(city["key"])
@@ -623,6 +634,7 @@ def main() -> None:
                 api_date,
                 jalali_date,
             )
+            consecutive_maztozi_connect_failures = 0
 
             print(
                 f"[{city_key}] merged {len(rows)} logical "
@@ -673,6 +685,28 @@ def main() -> None:
             message = f"[{city_key}] sync failed: {exc}"
             sync_failures.append(message)
             print(message, file=sys.stderr)
+            error_text = str(exc)
+            if (
+                synced_city_count == 0
+                and f"Could not fetch {city_key}" in error_text
+                and (
+                    "ConnectTimeoutError" in error_text
+                    or "timed out" in error_text.lower()
+                )
+            ):
+                consecutive_maztozi_connect_failures += 1
+                if (
+                    consecutive_maztozi_connect_failures
+                    >= CONSECUTIVE_CONNECT_FAILURE_LIMIT
+                ):
+                    print(
+                        "Aborting remaining cities early: Maztozi appears unreachable "
+                        f"after {consecutive_maztozi_connect_failures} consecutive connection timeouts.",
+                        file=sys.stderr,
+                    )
+                    break
+            else:
+                consecutive_maztozi_connect_failures = 0
 
     print(
         f"Worker synchronization completed for "
