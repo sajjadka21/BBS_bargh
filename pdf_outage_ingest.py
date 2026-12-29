@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -140,6 +142,19 @@ def extract_text_with_ocr(path: Path, lang: str = "fas+eng") -> str:
             "OCR dependencies missing. Install: pip install pytesseract Pillow "
             "and install Tesseract OCR with Persian ('fas') traineddata."
         ) from exc
+
+    # Auto-detect default Windows Tesseract installation if not yet on PATH.
+    if shutil.which("tesseract") is None:
+        win_tesseract = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+        if win_tesseract.exists():
+            pytesseract.pytesseract.tesseract_cmd = str(win_tesseract)
+
+    # Prefer user-local tessdata dir when Persian ('fas') data is stored there.
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    if local_app_data:
+        user_tessdata = Path(local_app_data) / "tesseract" / "tessdata"
+        if (user_tessdata / "fas.traineddata").exists():
+            os.environ["TESSDATA_PREFIX"] = str(user_tessdata)
 
     suffix = path.suffix.lower()
     images: list[Any] = []
