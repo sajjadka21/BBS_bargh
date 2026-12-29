@@ -479,7 +479,11 @@ def fetch_city(
     return merge_city_rows(all_rows), observations, snapshot_date
 
 
+_PREFERRED_SYNC_TRUST_ENV: bool = False
+
+
 def post_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
+    global _PREFERRED_SYNC_TRUST_ENV
     sync_url = required_env("WORKER_SYNC_URL")
     sync_secret = required_env("WORKER_SYNC_SECRET")
 
@@ -490,9 +494,13 @@ def post_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
     last_error: Exception | None = None
+    attempt_modes = (
+        [True, True, False, False]
+        if _PREFERRED_SYNC_TRUST_ENV
+        else [False, True, False, True]
+    )
 
-    for attempt in range(1, SYNC_ATTEMPTS + 1):
-        use_env_proxy = attempt in (3, 4)
+    for attempt, use_env_proxy in enumerate(attempt_modes, start=1):
         sync_session = requests.Session()
         sync_session.trust_env = use_env_proxy
         try:
@@ -523,6 +531,7 @@ def post_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
                     f"Unexpected Worker response: {result!r}"
                 )
 
+            _PREFERRED_SYNC_TRUST_ENV = use_env_proxy
             return result
 
         except (
