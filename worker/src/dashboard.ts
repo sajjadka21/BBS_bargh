@@ -281,7 +281,7 @@ function renderAll() {
       "<tr><td>" + esc(b.request_label) + "</td><td>" + esc(b.province + " / " + b.county) +
       "</td><td><code>****" + esc(b.bill_id_last4) + "</code></td><td>" + statusBadge(b.last_fetch_status || b.status) +
       "</td><td class='muted'>" + esc(b.last_fetched_at || "—") + "</td><td>" +
-      '<button class="' + (b.share_region_anonymously ? "" : "secondary") + '" onclick="toggleShare(\'' + esc(b.request_id) + '\',' + (b.share_region_anonymously ? 0 : 1) + ')">' +
+      '<button class="' + (b.share_region_anonymously ? "" : "secondary") + '" data-id="' + esc(b.request_id) + '" data-next="' + (b.share_region_anonymously ? 0 : 1) + '" onclick="toggleShare(this.dataset.id, Number(this.dataset.next))">' +
       (b.share_region_anonymously ? "✅ فعال (لغو)" : "غیرفعال (فعال‌سازی)") + "</button></td></tr>"
     ).join("") + "</tbody></table>";
 
