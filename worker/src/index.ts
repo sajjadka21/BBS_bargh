@@ -1,9 +1,13 @@
 import {
+  getAdminSystemStats,
   getOutageNumberAnalysis,
   listSyncStatuses,
+  listTelegramUsersWithFeatureStatuses,
   revokeTelegramUser,
   runDatabaseMaintenance,
 } from "./database";
+import { renderAdminDashboardHtml } from "./dashboard";
+import { listRegionCatalog } from "./regions";
 import {
   createBulkDiscoveryBatch,
   createCitySourceProposal,
@@ -27,11 +31,15 @@ import { synchronizeSnapshots } from "./sync";
 import { syncParsyarPowerOutage } from "./parsyar-power";
 import {
   completeManualOperation,
+  dispatchManualOperation,
+  listManualOperationRuns,
   markManualOperationStarted,
   markWaitingManualOperations,
+  type ManualOperationType,
 } from "./manual-operations";
 import {
   listSpecialFetchTargets,
+  setSpecialRequestAnonymousSharing,
   synchronizeSpecialOutages,
   updateProviderHealth,
 } from "./special-outages";
@@ -373,6 +381,118 @@ async function notifyAdminManualOperationResult(
 
 async function route(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
+
+  if (
+    request.method === "GET" &&
+    (url.pathname === "/dashboard" || url.pathname === "/admin/dashboard")
+  ) {
+    return new Response(renderAdminDashboardHtml(), {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+  }
+
+  if (request.method === "GET" && url.pathname === "/admin/overview") {
+    if (!hasBearerSecret(request, env.SYNC_SECRET)) return unauthorized();
+    await refreshRuntimeCities(env);
+    const [
+      stats,
+      cities,
+      managedCities,
+      users,
+      operations,
+      regions,
+      providerHealthResult,
+      specialRequestsResult,
+    ] = await Promise.all([
+      getAdminSystemStats(env.DB),
+      listSyncStatuses(env.DB),
+      listManagedCities(env.DB),
+      listTelegramUsersWithFeatureStatuses(env.DB),
+      listManualOperationRuns(env.DB, 15),
+      listRegionCatalog(env.DB),
+      env.DB.prepare(
+        "SELECT provider_key, status, detail, token_expires_at, checked_at " +
+          "FROM provider_health ORDER BY provider_key",
+      ).all<Record<string, unknown>>(),
+      env.DB.prepare(
+        "SELECT request_id, province, county, request_label, bill_id_last4, status, " +
+          "last_fetched_at, last_fetch_status, last_error, " +
+          "COALESCE(share_region_anonymously, 0) AS share_region_anonymously " +
+          "FROM special_lookup_requests ORDER BY created_at DESC LIMIT 100",
+      ).all<Record<string, unknown>>(),
+    ]);
+
+    return jsonResponse({
+      ok: true,
+      now: new Date().toISOString(),
+      stats,
+      cities,
+      managed_cities: managedCities,
+      users,
+      operations,
+      regions,
+      provider_health: providerHealthResult.results,
+      special_requests: specialRequestsResult.results,
+    });
+  }
+
+  if (
+    request.method === "POST" &&
+    url.pathname === "/admin/dispatch-operation"
+  ) {
+    if (!hasBearerSecret(request, env.SYNC_SECRET)) return unauthorized();
+    const raw = await parseJson(request);
+    if (!raw || typeof raw !== "object") {
+      return jsonResponse({ ok: false, error: "JSON object required." }, 400);
+    }
+    const op = String((raw as { operation?: unknown }).operation ?? "").trim();
+    const allowed: ManualOperationType[] = [
+      "fetch_all",
+      "fetch_cities",
+      "fetch_special",
+      "discover_pending",
+      "discover_all",
+    ];
+    if (!allowed.includes(op as ManualOperationType)) {
+      return jsonResponse({ ok: false, error: "Unsupported operation: " + op }, 400);
+    }
+    const result = await dispatchManualOperation(
+      env,
+      op as ManualOperationType,
+      env.ADMIN_TELEGRAM_USER_ID?.trim() || "dashboard",
+    );
+    return jsonResponse({ ok: true, ...result });
+  }
+
+  if (
+    request.method === "POST" &&
+    url.pathname === "/admin/special-request-sharing"
+  ) {
+    if (!hasBearerSecret(request, env.SYNC_SECRET)) return unauthorized();
+    const raw = await parseJson(request);
+    if (!raw || typeof raw !== "object") {
+      return jsonResponse({ ok: false, error: "JSON object required." }, 400);
+    }
+    const body = raw as Record<string, unknown>;
+    const requestId = String(body.request_id ?? "").trim();
+    if (!/^[a-f0-9]{32}$/i.test(requestId)) {
+      return jsonResponse({ ok: false, error: "Invalid request_id." }, 400);
+    }
+    const enabled = body.share_region_anonymously === true;
+    const updated = await setSpecialRequestAnonymousSharing(env.DB, requestId, enabled);
+    if (!updated) {
+      return jsonResponse({ ok: false, error: "Request not found." }, 404);
+    }
+    return jsonResponse({
+      ok: true,
+      request_id: requestId,
+      share_region_anonymously: enabled,
+    });
+  }
 
   if (request.method === "GET" && url.pathname === "/health") {
     await refreshRuntimeCities(env);

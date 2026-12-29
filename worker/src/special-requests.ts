@@ -42,6 +42,7 @@ export interface SpecialLookupRequest {
   provider_region: string;
   provider_region_source: string;
   provider_region_evidence: string;
+  share_region_anonymously?: number;
 }
 
 export interface SpecialBillIdChangeRequest {
@@ -67,7 +68,8 @@ const SPECIAL_REQUEST_COLUMNS =
   "provider_key, created_at, updated_at, decided_at, reminder_minutes, " +
   "last_fetched_at, last_fetch_status, last_error, observed_region_id, " +
   "observed_province, observed_county, provider_province, provider_county, " +
-  "provider_region, provider_region_source, provider_region_evidence";
+  "provider_region, provider_region_source, provider_region_evidence, " +
+  "COALESCE(share_region_anonymously, 0) AS share_region_anonymously";
 
 const BILL_CHANGE_COLUMNS =
   "change_id, request_id, telegram_user_id, chat_id, old_bill_id_last4, " +

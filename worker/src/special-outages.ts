@@ -110,7 +110,8 @@ async function getServiceRequest(
       "created_at, updated_at, decided_at, reminder_minutes, last_fetched_at, " +
       "last_fetch_status, last_error, observed_region_id, observed_province, " +
       "observed_county, provider_province, provider_county, provider_region, " +
-      "provider_region_source, provider_region_evidence " +
+      "provider_region_source, provider_region_evidence, " +
+      "COALESCE(share_region_anonymously, 0) AS share_region_anonymously " +
       "FROM special_lookup_requests WHERE request_id = ?",
   ).bind(requestId).first<SpecialRequestServiceRow>();
 }
@@ -375,6 +376,17 @@ export async function synchronizeSpecialOutages(
       const detail = error instanceof Error ? error.message : String(error);
       errors.push(`${requestId}: region catalog update failed: ${detail}`);
     }
+    try {
+      await publishAnonymousRegionOutages(
+        env.DB,
+        request,
+        current,
+        fetchedAt,
+      );
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      errors.push(`${requestId}: anonymous sharing failed: ${detail}`);
+    }
     processed += 1;
 
     const previousSignature = stableOutageSignature(previous);
@@ -407,6 +419,82 @@ export async function synchronizeSpecialOutages(
   }
 
   return { processed, changed, errors };
+}
+
+export async function publishAnonymousRegionOutages(
+  db: D1Database,
+  request: SpecialRequestServiceRow,
+  outages: SpecialOutageRow[],
+  fetchedAt: string,
+): Promise<number> {
+  if (Number(request.share_region_anonymously ?? 0) !== 1 || outages.length === 0) {
+    return 0;
+  }
+
+  const region = await db.prepare(
+    "SELECT r.linked_city_key FROM region_catalog r " +
+      "LEFT JOIN region_bill_links l ON l.region_id = r.region_id " +
+      "WHERE (r.region_id = ? OR l.request_id = ?) " +
+      "AND r.status = 'approved' AND r.linked_city_key IS NOT NULL AND r.linked_city_key <> '' " +
+      "LIMIT 1",
+  ).bind(request.observed_region_id || "", request.request_id).first<{ linked_city_key: string }>();
+
+  const cityKey = region?.linked_city_key?.trim() ?? "";
+  if (!cityKey) {
+    return 0;
+  }
+
+  // Only anonymized outage schedule fields are copied; bill ID, user ID,
+  // chat ID, and personal label are never included.
+  const statements = [];
+  for (const row of outages) {
+    const address = cleanText(row.address, 1200);
+    if (!address) continue;
+    const outageKey = await sha256([
+      "community",
+      cityKey,
+      row.outage_date,
+      row.from_time,
+      address,
+    ].join("\u001f"));
+    statements.push(
+      db.prepare(
+        "INSERT INTO outages " +
+          "(city_key, outage_key, address, outage_type, from_time, to_time, " +
+          "outage_date, outage_numbers, source_city_ids, fetched_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[\"bargheman_community\"]', ?) " +
+          "ON CONFLICT(city_key, outage_key) DO UPDATE SET " +
+          "outage_type = excluded.outage_type, to_time = excluded.to_time, fetched_at = excluded.fetched_at",
+      ).bind(
+        cityKey,
+        outageKey,
+        address,
+        cleanText(row.description || "برنامه‌ریزی‌شده - اشتراک ناشناس", 300),
+        row.from_time,
+        row.to_time,
+        row.outage_date,
+        fetchedAt,
+      ),
+    );
+  }
+
+  if (statements.length === 0) {
+    return 0;
+  }
+  await db.batch(statements);
+  return statements.length;
+}
+
+export async function setSpecialRequestAnonymousSharing(
+  db: D1Database,
+  requestId: string,
+  enabled: boolean,
+): Promise<boolean> {
+  const result = await db.prepare(
+    "UPDATE special_lookup_requests SET share_region_anonymously = ?, updated_at = ? " +
+      "WHERE request_id = ?",
+  ).bind(enabled ? 1 : 0, new Date().toISOString(), requestId).run();
+  return Number(result.meta.changes ?? 0) > 0;
 }
 
 export async function recordSpecialChangeEvent(
