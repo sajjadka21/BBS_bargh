@@ -406,10 +406,85 @@ def main() -> int:
         set_github_secret(args.repository, "BARGHEMAN_AUTHORIZATION", authorization)
         set_github_secret(args.repository, "BARGHEMAN_PLANNED_TEMPLATE", template_text)
         print(f"Saved BARGHEMAN_AUTHORIZATION and BARGHEMAN_PLANNED_TEMPLATE to {args.repository}.")
+        sync_secrets_to_arvan_vps(authorization, template_text)
     if expires:
         print(f"JWT expiry (UTC): {expires.isoformat()}")
     print("Bootstrap completed. Chrome does not need to remain open.")
     return 0
+
+
+def sync_secrets_to_arvan_vps(authorization: str, template_text: str) -> None:
+    """Push Bargheman session directly to Arvan VPS .env and enable its cron."""
+    import os
+    from pathlib import Path
+
+    ssh_key = Path(os.environ.get("USERPROFILE", "")) / ".ssh" / "ar-day-menu-privatekey.pem"
+    if not ssh_key.exists():
+        print("Arvan VPS SSH key not found; skipped automatic VPS sync.")
+        return
+
+    auth_b64 = base64.b64encode(authorization.encode("utf-8")).decode("ascii")
+    tpl_b64 = base64.b64encode(template_text.encode("utf-8")).decode("ascii")
+
+    remote_script = f"""set -euo pipefail
+APP_DIR="/opt/bbs-bargh-fetcher"
+AUTH_B64='{auth_b64}'
+TPL_B64='{tpl_b64}'
+python3 - "$APP_DIR/.env" "$AUTH_B64" "$TPL_B64" <<'PY'
+import base64, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+auth = base64.b64decode(sys.argv[2]).decode("utf-8")
+tpl = base64.b64decode(sys.argv[3]).decode("utf-8")
+updates = {{
+    "BARGHEMAN_AUTHORIZATION": auth,
+    "BARGHEMAN_PLANNED_TEMPLATE": tpl,
+}}
+lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+out = []
+seen = set()
+for line in lines:
+    matched = False
+    for k, v in updates.items():
+        if line.startswith(k + "="):
+            escaped = v.replace("'", "'\\''")
+            out.append(f"{{k}}='{{escaped}}'")
+            seen.add(k)
+            matched = True
+            break
+    if not matched:
+        out.append(line)
+for k, v in updates.items():
+    if k not in seen:
+        escaped = v.replace("'", "'\\''")
+        out.append(f"{{k}}='{{escaped}}'")
+p.write_text("\\n".join(out) + "\\n", encoding="utf-8")
+PY
+chmod 600 "$APP_DIR/.env"
+
+echo "Testing Bargheman sync on Arvan VPS..."
+: > /var/log/bbs-bargh/bargheman.log
+"$APP_DIR/run_bargheman.sh"
+tail -n 20 /var/log/bbs-bargh/bargheman.log
+
+TMP_CRON="$(mktemp)"
+crontab -l 2>/dev/null | grep -v "bbs-bargh-fetcher/run_bargheman" | grep -v "BBS_bargh Bargheman special" > "$TMP_CRON" || true
+{{
+  echo "# BBS_bargh Bargheman special sync (00:30, 06:00, 12:00, 18:00 Asia/Tehran)"
+  echo "0 21 * * * /opt/bbs-bargh-fetcher/run_bargheman.sh"
+  echo "30 2,8,14 * * * /opt/bbs-bargh-fetcher/run_bargheman.sh"
+}} >> "$TMP_CRON"
+crontab "$TMP_CRON"
+rm -f "$TMP_CRON"
+echo "ARVAN_BARGHEMAN_CRON_ACTIVE"
+"""
+    res = subprocess.run(
+        ["ssh", "-i", str(ssh_key), "-o", "ConnectTimeout=15", "root@95.38.235.200", "tr -d '\\r' | bash -s"],
+        input=remote_script.encode("utf-8"),
+        capture_output=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"Failed to sync Bargheman session to Arvan VPS (exit {res.returncode}).")
+    print("Synced Bargheman session and enabled 4x/day cron on Arvan VPS (day-menu).")
 
 
 if __name__ == "__main__":
