@@ -90,6 +90,8 @@ SYNC_READ_TIMEOUT_SECONDS = 35
 SYNC_TIMEOUT_SECONDS = 30
 SYNC_TIMEOUT = (SYNC_CONNECT_TIMEOUT_SECONDS, SYNC_READ_TIMEOUT_SECONDS)
 SYNC_ATTEMPTS = 4
+SYNC_CHUNK_ROWS = 20
+SYNC_CHUNK_OBSERVATIONS = 30
 CONSECUTIVE_CONNECT_FAILURE_LIMIT = 2
 OUTAGE_DURATION_MINUTES = 120
 
@@ -659,40 +661,52 @@ def main() -> None:
                 f"observations={len(observations)}."
             )
 
-            city_snapshot = {
-                "city_key": city_key,
-                "snapshot_date": snapshot_date,
-                "rows": rows,
-                "observations": observations,
-                "source_city_ids": city["source_city_ids"],
-                "sources_complete": True,
-            }
+            source_tag = (
+                os.environ.get(
+                    "FETCH_SOURCE",
+                    "github-self-hosted-fetcher",
+                ).strip()
+                or "github-self-hosted-fetcher"
+            )
 
-            payload = {
-                "source": (
-                    os.environ.get(
-                        "FETCH_SOURCE",
-                        "github-self-hosted-fetcher",
-                    ).strip()
-                    or "github-self-hosted-fetcher"
-                ),
-                "fetched_at": iran_now.isoformat(),
-                "jalali_date": jalali_date,
-                "cities": [city_snapshot],
-            }
+            # Split large cities into small requests so edge/ISP links never
+            # drop large POST /sync payloads (sync.ts merges same-date chunks).
+            row_chunks = [
+                rows[i : i + SYNC_CHUNK_ROWS]
+                for i in range(0, len(rows), SYNC_CHUNK_ROWS)
+            ] or [[]]
+            obs_chunks = [
+                observations[i : i + SYNC_CHUNK_OBSERVATIONS]
+                for i in range(0, len(observations), SYNC_CHUNK_OBSERVATIONS)
+            ]
+            total_chunks = max(len(row_chunks), len(obs_chunks))
 
-            result = post_snapshot(payload)
-
-            city_results = result.get("cities", [])
-
-            if not isinstance(city_results, list):
-                raise RuntimeError(
-                    "Worker response did not contain a cities list."
-                )
-
-            for city_result in city_results:
-                if isinstance(city_result, dict):
-                    print_city_sync_result(city_result)
+            for chunk_index in range(total_chunks):
+                chunk_rows = row_chunks[chunk_index] if chunk_index < len(row_chunks) else []
+                chunk_obs = obs_chunks[chunk_index] if chunk_index < len(obs_chunks) else []
+                city_snapshot = {
+                    "city_key": city_key,
+                    "snapshot_date": snapshot_date,
+                    "rows": chunk_rows,
+                    "observations": chunk_obs,
+                    "source_city_ids": city["source_city_ids"],
+                    "sources_complete": True,
+                }
+                payload = {
+                    "source": source_tag,
+                    "fetched_at": iran_now.isoformat(),
+                    "jalali_date": jalali_date,
+                    "cities": [city_snapshot],
+                }
+                result = post_snapshot(payload)
+                city_results = result.get("cities", [])
+                if not isinstance(city_results, list):
+                    raise RuntimeError(
+                        "Worker response did not contain a cities list."
+                    )
+                for city_result in city_results:
+                    if isinstance(city_result, dict):
+                        print_city_sync_result(city_result)
 
             synced_city_count += 1
 
