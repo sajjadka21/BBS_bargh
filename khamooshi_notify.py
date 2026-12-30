@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -504,10 +505,15 @@ def post_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
         sync_session = requests.Session()
         sync_session.trust_env = use_env_proxy
         try:
+            body_bytes = json.dumps(
+                payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
             response = sync_session.post(
                 sync_url,
                 headers=headers,
-                json=payload,
+                data=body_bytes,
                 timeout=SYNC_TIMEOUT,
             )
 
